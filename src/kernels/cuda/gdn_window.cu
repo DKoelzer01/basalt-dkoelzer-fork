@@ -243,10 +243,17 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
         for (int i = tid; i < 2 * 32 * NJ; i += S) {   // the alpha/beta rows into shared memory
             const int r = i / (32 * NJ), k = i % (32 * NJ);
             const uint4* src = reinterpret_cast<const uint4*>((r ? a.w_beta : a.w_alpha) + (size_t) gh * a.n_embd) + k;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+            // a Turing peer has no cp.async: a plain copy, published by the rec_sync below
+            *reinterpret_cast<uint4*>(&sm.wab[r][k]) = __ldg(src);
+#else
             asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"((uint32_t) __cvta_generic_to_shared(&sm.wab[r][k])),
                          "l"(src) : "memory");
+#endif
         }
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
         asm volatile("cp.async.commit_group;" ::: "memory");
+#endif
     }
     [[maybe_unused]] const float gam = a.gamma[col];   // read by the norm, which a build below sm_90 does not compile
     stamp(a, 1);
@@ -255,7 +262,9 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
     // predecessor passed its own wait on the hc read), so they are computed while the projections still run
     if constexpr (!GIN) {
         const float dt = a.dt[gh], sa = a.ssm_a[gh];
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
         asm volatile("cp.async.wait_all;" ::: "memory");
+#endif
         rec_sync<SUB>();
         if constexpr (SPLIT) {   // a token per warp
             for (int t = rg; t < T; t += RG) {

@@ -58,6 +58,20 @@ struct Cfg {
 
 __device__ __forceinline__ unsigned smem_u32(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+// A Turing (sm_75) peer has neither cp.async nor L2 cache policies: the copies are plain loads and stores that
+// finish before the next instruction, so commit and wait have nothing to do (the callers' __syncthreads still
+// publishes the tile). Correct, without the load pipelining.
+__device__ __forceinline__ uint64_t evict_first_policy() { return 0; }
+__device__ __forceinline__ void cp_async8(void* dst, const void* src, uint64_t pol) {
+    (void) pol;
+    *(uint2*) dst = __ldg((const uint2*) src);
+}
+__device__ __forceinline__ void cp_async16(void* dst, const void* src) { *(uint4*) dst = __ldg((const uint4*) src); }
+__device__ __forceinline__ void cp_commit() {}
+template<int N>
+__device__ __forceinline__ void cp_wait() {}
+#else
 __device__ __forceinline__ uint64_t evict_first_policy() {
     uint64_t p;
     asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(p));
@@ -74,6 +88,7 @@ __device__ __forceinline__ void cp_async16(void* dst, const void* src) {
 __device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;" ::: "memory"); }
 template<int N>
 __device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;" ::"n"(N) : "memory"); }
+#endif
 
 template<bool BF>
 __device__ __forceinline__ void mma16816(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {

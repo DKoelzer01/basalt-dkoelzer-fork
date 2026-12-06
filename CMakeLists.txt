@@ -844,7 +844,7 @@ if(PEER_ADA)
     src/kernels/cuda/elementwise.cu
     src/models/deepseek41/prefill_ffn.cu   # swiglu_split_clamped: the activation of DeepSeek's peer prompt share
     src/models/hy4flash/kernels/ops.cu     # swiglu_split_clamped: the activation of Hy4-flash's peer prompt share
-    PROPERTIES COMPILE_OPTIONS "--generate-code=arch=compute_86,code=sm_86")
+    PROPERTIES COMPILE_OPTIONS "--generate-code=arch=compute_86,code=sm_86;--generate-code=arch=compute_75,code=sm_75")
 endif()
 
 # ---- kernels ----
@@ -925,7 +925,7 @@ if(PEER_ADA)
   # the two-stage head's share of the vocabulary (q80p_vhead) runs on the peer, behind its window; appended, since the
   # line above sets this file's options
   set_property(SOURCE src/models/qwen4exp/kernels/q80_vhead.cu APPEND PROPERTY COMPILE_OPTIONS
-               "--generate-code=arch=compute_86,code=sm_86")
+               "--generate-code=arch=compute_86,code=sm_86;--generate-code=arch=compute_75,code=sm_75")
 endif()
 
 # ---- engine -----------------------------------------------------
@@ -2499,7 +2499,7 @@ if(BUILD_TESTING)
   if(PEER_ADA)
     # its SwiGLU runs on the second card, which may be the sm_89 peer
     set_property(SOURCE tests/prefill/peer_share_parity.cu APPEND PROPERTY COMPILE_OPTIONS
-                 "--generate-code=arch=compute_86,code=sm_86")
+                 "--generate-code=arch=compute_86,code=sm_86;--generate-code=arch=compute_75,code=sm_75")
   endif()
   if(BASALT_MODEL_QWEN4EXP)
   add_executable(prefill_pinned_copy_test tests/models/qwen4exp/prefill/prefill_pinned_copy_test.cpp)
