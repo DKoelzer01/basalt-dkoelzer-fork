@@ -86,6 +86,18 @@ Flow Request::decode_loop(B& b) {
                 }
             }
         }
+        if constexpr (kSpec) {
+            // the phase temperature: a window samples every row at one temperature, so a thinking window ends before a
+            // draft of the thinking's close - the last row draws the close (or not) at the thinking's temperature, and
+            // the next window, fed the close, samples at the answer's
+            if (in_think && !first_window && ppl == nullptr)
+                for (int j = 1; j < T; ++j)
+                    if (window[(size_t) j] == req_think_id) {
+                        T = b.is_tree_draft() && !from_sfx ? 1 : j;   // a tree's nodes are no chain to cut
+                        n_neural = std::min(n_neural, T - 1);
+                        break;
+                    }
+        }
         if (e0 > 0)
             for (int i = 1; i < T; ++i) window[(size_t) i] = (int32_t) ids[(size_t) (p + i)];
         if (ppl != nullptr)
@@ -242,6 +254,7 @@ Flow Request::decode_loop(B& b) {
                 basalt::core::progress_beat();
                 ++produced_n;
                 b.on_token(outv[(size_t) i]);
+                phase_note(outv[(size_t) i]);
                 eos = ppl == nullptr &&
                       std::find(eos_ids.begin(), eos_ids.end(), (int64_t) outv[(size_t) i]) != eos_ids.end();
             }

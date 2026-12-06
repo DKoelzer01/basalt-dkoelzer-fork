@@ -132,6 +132,16 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
             if (!w.from_sfx) w.n_neural = gr.kept;
         }
     }
+    if (sl.think_id >= 0) {   // the phase temperature, as the solo loop's: no window crosses the thinking's close
+        sp.temperature = sl.in_think ? sl.think_temp : sl.answer_temp;
+        if (sl.in_think)
+            for (int j = 1; j < T; ++j)
+                if (w.win[(size_t) j] == sl.think_id) {
+                    T = w.T = is_tree && !w.from_sfx ? 1 : j;   // a tree's nodes are no chain to cut
+                    w.n_neural = std::min(w.n_neural, T - 1);
+                    break;
+                }
+    }
     w.win.resize((size_t) T);
     w.out.assign((size_t) T, -1);
     w.d = {};
@@ -287,6 +297,7 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
         ++sl.produced;
         ++sl.p;
         sl.x = y;
+        if (sl.in_think && y == sl.think_id) sl.in_think = false;   // the next window samples at the answer's temperature
         if (sl.sfx) sl.sfx->append(y);
         line += " " + std::to_string(y);
         const bool eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();

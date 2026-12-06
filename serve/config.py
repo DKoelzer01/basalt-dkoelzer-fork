@@ -13,6 +13,7 @@ from pathlib import Path
 from serve import ROOT
 from serve.engine.image_source import parse_url_host
 from serve.engine.vision import VIDEO_MAX_TOKENS, VISION_MODES, VISION_USAGE, vision_mode
+from serve.prompt import PHASE_KEY
 from serve.util.console import tagged
 from serve.util.parallel import parallel_map
 
@@ -25,7 +26,7 @@ ENTRY_OPTIONS = frozenset({"model", "alias"})
 MODEL_OPTIONS = frozenset({
     "gpu", "gpu-mode", "gpu-share", "vision", "max-running", "kv-pool", "idle-sleep", "idle-unload", "min-free-vram-mib", "fit-max-tokens",
     "grammar", "reasoning-effort", "reasoning-budget-tokens", "thinking-loop-tokens", "answer-room", "temperature", "top-p", "top-k", "min-p",
-    "presence-penalty", "frequency-penalty", "repetition-penalty", "penalty-last-n", "seed", "video-max-tokens"})
+    "think-temperature", "answer-temperature", "presence-penalty", "frequency-penalty", "repetition-penalty", "penalty-last-n", "seed", "video-max-tokens"})
 GRAMMAR_DEFAULT = True                      # the `grammar` option when neither the file nor the command line sets it
 
 
@@ -419,7 +420,54 @@ SAMPLING_KEYS = {
     "dynatemp_exponent": (float, lambda v: _num(v) and v >= 0, "a number >= 0"),
     "smoothing_factor": (float, lambda v: _num(v) and v >= 0, "a number >= 0 (0 = off)"),
     "smoothing_curve": (float, _num, "a number"),
+    # the phase temperature (phase_sampling): the thinking's own, and the answer's after the thinking's close
+    "think_temperature": (float, lambda v: _num(v) and v >= 0, "a number >= 0 (absent: temperature)"),
+    "answer_temperature": (float, lambda v: _num(v) and v >= 0, "a number >= 0 (absent: temperature)"),
 }
+PHASE_TEMPS = ("think_temperature", "answer_temperature")
+
+
+def hoisted_phase_temps(req):
+    """The request with think_temperature/answer_temperature given only inside chat_template_kwargs copied to the top
+    level (a top-level value wins), so the launch defaults fill only what neither place sets.  Unchanged otherwise."""
+    kw = (req or {}).get("chat_template_kwargs")
+    if not isinstance(kw, dict):
+        return req
+    up = {k: kw[k] for k in PHASE_TEMPS if kw.get(k) is not None and req.get(k) is None}
+    return {**req, **up} if up else req
+
+
+def phase_sampling(sampling, thinking: bool, close_id):
+    """The phase temperature: `sampling` (the request's, defaults filled) with "temperature" the answer's and, while
+    the reply thinks, PHASE_KEY = (the thinking's temperature, the token id that closes the thinking), which the engine
+    samples the thinking at.  An absent think_temperature or answer_temperature is the request's temperature (absent:
+    0, greedy).  A reply without thinking samples at answer_temperature only.  Equal phases send a plain temperature;
+    neither field: `sampling` itself, unchanged.  ValueError for a greedy phase beside a sampled one, or a model whose
+    thinking has no single close token (`close_id` None)."""
+    if not sampling:
+        return sampling
+    think, answer = (sampling.get(k) for k in PHASE_TEMPS)
+    if think is None and answer is None:
+        return sampling
+    base = sampling.get("temperature")
+    base = float(base) if _num(base) else 0.0
+    answer_t = float(answer) if answer is not None else base
+    out = {**sampling, "temperature": answer_t}
+    if not thinking:
+        return out
+    think_t = float(think) if think is not None else base
+    if think_t == answer_t:
+        return out
+    if think_t <= 0 or answer_t <= 0:
+        raise ValueError(f"think_temperature {think_t:g}, answer_temperature {answer_t:g}: a greedy phase (temperature 0) "
+                         "cannot sit beside a sampled one; give both phases a temperature > 0 (or set temperature)")
+    if close_id is None:
+        raise ValueError("think_temperature: this model's thinking has no single closing token, so its thinking and "
+                         "its answer cannot take their own temperatures")
+    out[PHASE_KEY] = (think_t, int(close_id))
+    return out
+
+
 # the samplers --more-samplers on lets a request set (off: a request that switches one on is refused); the value
 # that switches each one on
 MORE_SAMPLERS = {
@@ -449,6 +497,12 @@ def checked_sampling(req: dict) -> None:
         value = req.get(key)
         if value is not None and not ok(value):
             raise ValueError(f"{key}: expected {expected}, not {value!r}")
+    kw = req.get("chat_template_kwargs")
+    if isinstance(kw, dict):                            # the phase temperatures may come there too
+        for key in PHASE_TEMPS:
+            value, (_, ok, expected) = kw.get(key), SAMPLING_KEYS[key]
+            if value is not None and not ok(value):
+                raise ValueError(f"chat_template_kwargs.{key}: expected {expected}, not {value!r}")
     rd = req.get("relaxed_drafting")
     if rd is not None and rd is not False and not (_num(rd) and 0 <= rd <= 1):
         raise ValueError(f"relaxed_drafting: expected false or a number 0..1, not {rd!r}")
@@ -694,6 +748,8 @@ def build_parser() -> argparse.ArgumentParser:
                          "seconds (Linux; the driver suspends the engine's GPU state)")
     for key, text in (
             ("temperature", "0 = greedy; higher is more random"),
+            ("think-temperature", "the temperature while the reply thinks, > 0 (absent: temperature)"),
+            ("answer-temperature", "the temperature after the thinking closes, > 0 (absent: temperature)"),
             ("top-p", "nucleus cutoff, 0 < value <= 1 (1 = off)"),
             ("top-k", "keep the K likeliest tokens (0 = off: every token)"),
             ("min-p", "drop tokens less likely than this times the likeliest, 0..1 (0 = off)"),
