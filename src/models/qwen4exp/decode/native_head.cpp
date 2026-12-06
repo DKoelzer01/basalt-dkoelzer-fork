@@ -10,6 +10,7 @@
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 #include "basalt/platform/memory.hpp"
+#include "basalt/core/older_main.hpp"
 
 #include <cuda_runtime.h>
 #include <climits>
@@ -190,7 +191,10 @@ bool NativeHead::run(const float* mixed, float* logits, void* stream, std::strin
         return false;
     }
     try {
-        if (i8_ != nullptr) {   // W8A8 on the int8 rows (the activations rounded once, from the floats)
+        if (i8_ != nullptr && basalt::core::older_paths()) {   // an older main card: the int8 rows on native_mmvq
+            basalt::kernels::native_quantize_q8_1(mixed, scratch_, n_in_, 1, stream);
+            basalt::kernels::native_mmvq(basalt::kernels::kNativeI8Row, i8_, scratch_, logits, n_in_, n_out_, 1, stream);
+        } else if (i8_ != nullptr) {   // W8A8 on the int8 rows (the activations rounded once, from the floats)
             basalt::kernels::w8a8_quantize(mixed, scratch_, n_in_, 1, stream);
             basalt::kernels::w8a8_head(i8_, n_in_, n_out_, scratch_, 1, logits, stream);
         } else if (type_ == 13) {
