@@ -1,0 +1,76 @@
+name: fork-windows
+
+# The fork's own check (not upstream's): the qwen4exp engine with the fork's patches builds with MSVC + CUDA on Windows in
+# the configurations FORK.md documents. No GPU: compile and the cpu-labelled tests only. Runs on pushes to exp/* branches
+# and by hand; upstream's ci.yml runs on main and pull requests only.
+on:
+  push:
+    branches: ["exp/**"]
+    paths-ignore:
+      - "docs/**"
+      - "**.md"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CUDA_VERSION: "13.0.2"
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: sm120            # RTX 50 main card (RTX 5070): the normal build
+            options: ""
+          - name: sm120-peer       # the server's live shape: sm_120 main card, older peer cards (86, 89, 75)
+            options: "-DPEER_ADA=ON"
+          - name: older-89         # RTX 40 main card (RTX 4070): the older-card build
+            options: "-DMAIN_OLDER=89"
+    name: windows ${{ matrix.name }}
+    runs-on: windows-2022
+    timeout-minutes: 300
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/toolchain
+        with:
+          cuda-version: ${{ env.CUDA_VERSION }}
+          cache-key: fork-windows-${{ matrix.name }}
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12"
+
+      - name: Configure
+        run: >
+          cmake -S . -B build -G Ninja
+          -DCMAKE_BUILD_TYPE=Release
+          -DBASALT_MODELS=qwen4exp
+          -DBUILD_TESTING=ON
+          -DCMAKE_CUDA_ARCHITECTURES=120
+          ${{ matrix.options }}
+          -DCMAKE_C_COMPILER_LAUNCHER=ccache
+          -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache
+          -DPython3_EXECUTABLE="$(python -c 'import sys;print(sys.executable.replace(chr(92),"/"))')"
+
+      - name: Build
+        run: cmake --build build -j "$(nproc)" -- -k 0
+
+      - name: CPU tests
+        run: |
+          mkdir -p build/tmp
+          export TEMP="$PWD/build/tmp" TMP="$PWD/build/tmp" TMPDIR="$PWD/build/tmp"
+          ctest --test-dir build -L cpu -LE avx512 -j 4 --output-on-failure --timeout 300
