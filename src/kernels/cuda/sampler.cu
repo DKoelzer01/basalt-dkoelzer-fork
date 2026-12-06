@@ -31,6 +31,7 @@
 // the same arithmetic over the sorted list.
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/core/diag.hpp"
+#include "basalt/core/older_main.hpp"
 #include "philox.cuh"
 
 #include <cub/device/device_radix_sort.cuh>
@@ -1855,7 +1856,7 @@ bool sample_greedy_cluster(const float* logits, int n_tokens, int n_vocab, int* 
         int major = 0, clusters = 0;
         cudaFuncAttributes fa{};
         const bool runs = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-                          major >= 9 &&
+                          major >= 9 && !basalt::core::older_paths_dev(dev) &&
                           cudaFuncGetAttributes(&fa, sampler_greedy_cluster_kernel) == cudaSuccess &&
                           fa.ptxVersion >= 90 && fa.binaryVersion >= 90 &&
                           cudaOccupancyMaxActiveClusters(&clusters, sampler_greedy_cluster_kernel, &cfg) ==
@@ -1898,7 +1899,7 @@ bool sample_greedy_top_prob(const float* logits, int n_tokens, int n_vocab, cons
         int major = 0, clusters = 0;
         cudaFuncAttributes fa{};
         const bool runs = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-                          major >= 9 &&
+                          major >= 9 && !basalt::core::older_paths_dev(dev) &&
                           cudaFuncGetAttributes(&fa, sampler_greedy_top_prob_cluster_kernel) == cudaSuccess &&
                           fa.ptxVersion >= 90 && fa.binaryVersion >= 90 &&
                           cudaOccupancyMaxActiveClusters(&clusters, sampler_greedy_top_prob_cluster_kernel, &cfg) ==

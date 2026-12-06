@@ -5,6 +5,7 @@
 // operations are spelled out as the flush-to-zero PTX instructions that build emits.
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/diag.hpp"
+#include "basalt/core/older_main.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fp8_mix.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
@@ -219,7 +220,7 @@ static_assert(offsetof(HcLaunch, tm) % 64 == 0, "the TMA descriptors must sit on
 __device__ __forceinline__ unsigned smem_u32(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
 // below sm_90 (a MAIN_OLDER build): no TMA, bulk copies or cluster fences. The fused read is never launched there
-// (hc_fused_supported(): major 12), so these primitives only have to compile.
+// (hc_fused_supported(): major 12 and not older_paths()), so these primitives only have to compile.
 __device__ __forceinline__ void mbar_init(uint64_t*, unsigned) { __trap(); }
 __device__ __forceinline__ void mbar_expect_tx(uint64_t*, unsigned) { __trap(); }
 __device__ __forceinline__ void mbar_wait(uint64_t*, unsigned) { __trap(); }
@@ -1676,7 +1677,9 @@ const DevInfo& dev_info() {
             cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
             cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
             d.sms = sms;
-            d.ok = major == 12 && optin >= SMEM + 1024 &&
+            // an older main card, or --exp older_paths=1 on a Blackwell card (older_main.hpp): the matrices are BF16
+            // there (hc8.cpp), with no 8-bit copies, and the reads take the BF16 route
+            d.ok = major == 12 && !basalt::core::older_paths_dev(dev) && optin >= SMEM + 1024 &&
                    cudaMalloc((void**) &d.t10, ((size_t) NE + (size_t) sms * 2 * KT) * 4) == cudaSuccess &&
                    cudaMalloc((void**) &d.cn, (size_t) NSLOT * CN_SLOT * 8) == cudaSuccess &&
                    cudaMemset(d.cn, 0, (size_t) NSLOT * CN_SLOT * 8) == cudaSuccess &&   // tag 0: no read's
