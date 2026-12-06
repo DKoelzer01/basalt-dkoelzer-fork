@@ -29,7 +29,7 @@ __global__ void __launch_bounds__(kDmThreads, 4) dm_peer_kernel(DmPeerArgs a) {
     float* gate = (float*) a.scratch;
     float* up = gate + (size_t) kDmCap * a.n_ff;
     block_q8_1* xq0 = (block_q8_1*) (up + (size_t) kDmCap * a.n_ff);
-    DmRing* hdr = (DmRing*) (xq0 + (size_t) kVerifyDmMaxT * (a.n_embd / 32));
+    DmRing* hdr = (DmRing*) (xq0 + (size_t) kVerifyDmPeerRows * (a.n_embd / 32));
     unsigned int* done = (unsigned int*) (hdr + 1);
     float* wlog = (float*) (done + kDmCap + 4);
     unsigned long long* wlist = (unsigned long long*) (wlog + kVerifyDmMaxT * kDmPredExperts);
@@ -157,7 +157,7 @@ __global__ void __launch_bounds__(kDmThreads, 4) dm_peer_kernel(DmPeerArgs a) {
                 const uint4* src = (const uint4*) (a.rings_m + s);
                 const uint4* xs = (const uint4*) (a.xq_m + (size_t) s * a.xq_stride);
                 constexpr int h16 = (int) (sizeof(DmRing) / 16);
-                const int n16 = h16 + min(nt, kVerifyDmMaxT) * (a.n_embd / 32) * (int) sizeof(block_q8_1) / 16;
+                const int n16 = h16 + min(nt, kVerifyDmPeerRows) * (a.n_embd / 32) * (int) sizeof(block_q8_1) / 16;
                 // a thread's loads all go out before its first store: one round trip over the link, not one a pass
                 constexpr int kLd = 4;
                 for (int i0 = tid; i0 < n16; i0 += kLd * kDmThreads) {
@@ -184,13 +184,13 @@ __global__ void __launch_bounds__(kDmThreads, 4) dm_peer_kernel(DmPeerArgs a) {
         stamp(s, 1);
         if (hdr->n_tok < 0) return;              // released: the window is being abandoned
         const bool warm_next = warm && s + 1 < a.steps && blockIdx.x != 0;
-        const int w_tok = min(hdr->n_tok, kVerifyDmMaxT), w_layer = hdr->layer;
+        const int w_tok = min(hdr->n_tok, kVerifyDmPeerRows), w_layer = hdr->layer;
         if (hdr->n_peer == 0) {                  // block 0 rewrites the header next ring
             if (!dm_grid_sync(w, bar, ++bars * (unsigned int) nb, &s_ok)) return;
             if (warm_next) dm_warm(a, sm, xq, w_tok, w_layer, ring + 1u, wlog, wlist, 0u);
             continue;
         }
-        const int n_tok = min(hdr->n_tok, kVerifyDmMaxT), layer = hdr->layer, n = n_tok * a.k;
+        const int n_tok = min(hdr->n_tok, kVerifyDmPeerRows), layer = hdr->layer, n = n_tok * a.k;
         w.layer = layer; w.n_tok = n_tok; w.n = n;
         unsigned long long blob = 0ull;   // a peer entry's blob, loaded while the block groups
         if (tid < n) {
@@ -211,7 +211,7 @@ __global__ void __launch_bounds__(kDmThreads, 4) dm_peer_kernel(DmPeerArgs a) {
         bool bad = false, big = false;
         for (int g = 0; g < sm.ng; ++g) {
             bad |= sm.gptr[g] == 0ull;
-            big |= sm.start[g + 1] - sm.start[g] > kDmMaxEnt;
+            big |= sm.start[g + 1] - sm.start[g] > kDmPeerMaxEnt;
         }
         if (big && tid == 0) dm_abort(w, &sm, 2u, 0u, -1, 0u, 0u);
         stamp(s, 2);

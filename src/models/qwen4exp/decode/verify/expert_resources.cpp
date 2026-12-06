@@ -56,13 +56,14 @@ bool Verifier::dm_init(std::string& err) {
     const auto& lay = basalt::kernels::cpu::expert_layout();
     const char* why = nullptr;
     bool fine = false;   // the planner is off because nothing needs it
-    // the peer card's kernel holds kVerifyDmMaxT rows; CUDA0's own planners kDmCap entries
+    // the planners take kDmCap entries: kVerifyDmMaxRows rows at most on one card; the peer card's kernel is built for
+    // kVerifyDmPeerRows (with the GDN mixer split, which gs_init takes below, its mixer item holds kVerifyDmMaxT)
     const bool peers = peer_ != nullptr || !xpeers_.empty();
     const int64_t layer_end = le_ < 0 ? g.n_layers : le_;
     // a split stage's slot table covers its own cache, and the upload reads every layer's slot ids, so a width the
     // grouped kernels take on one card stays off here. 640-wide layers still join, as they do on a peer.
     const bool split = lb_ != 0 || layer_end != g.n_layers;
-    const int rows = peers ? (int) kVerifyDmMaxT : std::min((int) kVerifyDmMaxRows, (int) (kDmCap / std::max<int64_t>(1, ss_->k)));
+    const int rows = std::min(peers ? (int) kVerifyDmPeerRows : (int) kVerifyDmMaxRows, (int) (kDmCap / std::max<int64_t>(1, ss_->k)));
     // One card's whole model that starts with every expert in VRAM runs the zero-doorbell graph and takes the tail once
     // some leave (refresh_ar), so its tail is built here all the same.  A stage of a layer split or beside a peer card
     // keeps the host-planned doorbell graph for those windows (beside a peer the tail brings the head and mixer splits
@@ -230,6 +231,9 @@ bool Verifier::dm_init(std::string& err) {
     if (d->pdev >= 0) {
         hs_init();
         gs_init();
+        // the split's mixer item on the peer (dm_peer_kernel's MIX build) holds kVerifyDmMaxT rows: its windows stay
+        // at that many (the buffers above, sized for more, still fit)
+        if (gs_mixl_ != nullptr && dm_rows_ > (int) kVerifyDmMaxT) dm_rows_ = (int) kVerifyDmMaxT;
     }
     if (cpu_warm && codes_ok) {
         CpuWarm* w = new CpuWarm;
@@ -245,7 +249,7 @@ bool Verifier::dm_init(std::string& err) {
     if (d->pdev >= 0) {
         served = ", the peer card served by a persistent kernel (" + std::to_string(d->pblocks) + " blocks";
         for (const DecMoe::XPeer& x : d->xp) served += ", then " + std::to_string(x.pblocks) + " on CUDA" + std::to_string(x.dev);
-        served += ")";
+        served += "; windows of up to " + std::to_string(dm_rows_) + " rows)";
     }
     basalt::log::info("basalt verify", "the MoE tail planned on the device%s%s", served.c_str(),
                  all_resident_ ? ", for the windows with experts out of VRAM" : "");

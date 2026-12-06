@@ -222,9 +222,11 @@ std::string dec_moe_stats_text(const unsigned long long* w, double windows) {
 }
 
 size_t dec_moe_peer_scratch_bytes(int n_embd, int n_ff) {
-    return (size_t) kDmCap * n_ff * 2 * sizeof(float) + (size_t) kVerifyDmMaxT * (n_embd / 32) * sizeof(block_q8_1) +
+    // dm_peer_kernel's layout: gate, up, the ring's q8_1 rows (kVerifyDmPeerRows), its header, the group counters, the
+    // warm-up's logits and list, the second row buffer
+    return (size_t) kDmCap * n_ff * 2 * sizeof(float) + (size_t) kVerifyDmPeerRows * (n_embd / 32) * sizeof(block_q8_1) +
            sizeof(DmRing) + (kDmCap + 4) * sizeof(unsigned int) + (size_t) kVerifyDmMaxT * kDmPredExperts * sizeof(float) +
-           kDmCap * sizeof(unsigned long long) + (size_t) kVerifyDmMaxT * (n_embd / 32) * sizeof(block_q8_1) + 256;
+           kDmCap * sizeof(unsigned long long) + (size_t) kVerifyDmPeerRows * (n_embd / 32) * sizeof(block_q8_1) + 256;
 }
 
 std::string dec_moe_peer_diag(const uint32_t* d) {

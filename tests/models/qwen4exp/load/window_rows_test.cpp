@@ -48,9 +48,10 @@ int main() {
     check(auto_window_rows(8, 8, 10, true, false, false, 20 * GiB, 74 * GiB, wb) == cap10,
           "partial-resident 8 slots (k=10) unlocks kDmCap/10");
 
-    // Peer card keeps peer kernel's kVerifyDmMaxT limit
-    check(auto_window_rows(4, 8, 8, true, false, true, 11 * GiB, 18 * GiB, wb) == basalt::kernels::kVerifyDmMaxT,
-          "peer card keeps kVerifyDmMaxT (12)");
+    // Peer card keeps the peer kernel's kVerifyDmPeerRows limit (16 at k=8)
+    check(auto_window_rows(4, 8, 8, true, false, true, 11 * GiB, 18 * GiB, wb) ==
+              std::min(basalt::kernels::kVerifyDmPeerRows, (int) (basalt::kernels::kDmCap / 8)),
+          "peer card keeps kVerifyDmPeerRows (16)");
 
     // Layer split stays at min_floor
     check(auto_window_rows(4, 8, 8, true, true, false, 11 * GiB, 18 * GiB, wb) == 8, "layer split stays at min_floor");

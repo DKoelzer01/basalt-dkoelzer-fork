@@ -20,8 +20,9 @@ inline int auto_window_rows(int batch, int spec, int64_t k_routed, bool batch_wi
         if (avail_bytes - (int64_t) window_b(r) >= expert_total_bytes) return r;
     if (avail_bytes - (int64_t) window_b(min_floor) >= expert_total_bytes) return min_floor;
     if (!batch_windows || multi_gpu || spec <= 1) return min_floor;
-    const int dm_cap = peers ? kVerifyDmMaxT
-                             : std::min(kVerifyDmMaxRows, (int) (kDmCap / std::max<int64_t>(1, k_routed)));
+    // beside a peer card the peer kernel's rows (kVerifyDmPeerRows, fork R5), else one card's
+    const int dm_cap = std::min(peers ? kVerifyDmPeerRows : kVerifyDmMaxRows,
+                                (int) (kDmCap / std::max<int64_t>(1, k_routed)));
     const int dm_want = std::min(want, std::max(1, batch) * spec);
     const int target = std::min(dm_want, std::max(min_floor, dm_cap));
     const int64_t base_b = (int64_t) window_b(min_floor);
