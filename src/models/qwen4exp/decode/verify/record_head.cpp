@@ -13,6 +13,7 @@
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 #include "basalt/kernels/sampler.hpp"
+#include "basalt/core/older_main.hpp"
 #include <algorithm>
 #include <exception>
 #include <string>
@@ -86,7 +87,11 @@ bool Verifier::WindowRecorder::head() {
                     else
                         native_mmvq(v_.head_->type(), w, x, y, (int) N, n, T, s);
                 };
-                if (v_.head_->i8() != nullptr && !v_.hs_two_ && v_.hs_rows_ <= 0) {
+                if (v_.head_->i8() != nullptr && older_paths()) {
+                    // an older main card: the int8 rows (codes, then one FP32 scale a row: native_mmvq's
+                    // kNativeI8Row form) against the q8_1 rows, not the sm_120a W8A8 GEMM; no head split
+                    native_mmvq(kNativeI8Row, v_.head_->i8(), v_.xq_, v_.head_logits_, (int) N, (int) v_.n_vocab_, T, cs);
+                } else if (v_.head_->i8() != nullptr && !v_.hs_two_ && v_.hs_rows_ <= 0) {
                     w8a8_quantize(v_.head_mixed_, v_.xq_, (int) N, T, cs);   // the int8 rows round once, from the floats
                     w8a8_head(v_.head_->i8(), (int) N, (int) v_.n_vocab_, v_.xq_, T, v_.head_logits_, cs);
                 } else if (v_.hs_two_ && !v_.batch_rec_ && q80p_supported((int) N, T)) {

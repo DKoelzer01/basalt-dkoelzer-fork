@@ -14,6 +14,7 @@
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/core/device.hpp"
+#include "basalt/core/older_main.hpp"
 #include "basalt/kernels/pdl.hpp"
 
 #include <cuda_fp16.h>
@@ -34,7 +35,9 @@ namespace basalt::kernels {
 namespace {
 
 constexpr int kMaxCols = 8;
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900   // (only the sm_90+ kernels below read it; a MAIN_OLDER pass has none)
 constexpr int kQ81 = 36;   // bytes of a q8_1 block: half2 (d, d * sum), 32 codes
+#endif
 
 template<int TYPE> struct Fmt;
 template<> struct Fmt<8> { static constexpr int SB = 272; };   // eight 34-byte Q8_0 blocks
@@ -365,6 +368,7 @@ __device__ __forceinline__ void half_sb_terms(float (&acc)[4], const uint8_t* co
 }
 #endif
 
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900   // (read by the sm_90+ kernels only)
 // a row's sum as stored: the int8-row form's times the row's scale (past the n_out rows of row_bytes codes)
 __device__ __forceinline__ float i8row_out(float v, const uint8_t* w, int n_out, size_t row_bytes, int row) {
     return __fmul_rn(v, __ldg(reinterpret_cast<const float*>(w + (size_t) n_out * row_bytes) + row));
@@ -374,6 +378,7 @@ __device__ __forceinline__ float dtc_out(float v, const uint8_t* w, int n_out, s
     if constexpr (TYPE == kNativeI8Row) return i8row_out(v, w, n_out, row_bytes, row);
     else return v;
 }
+#endif
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
 // block blk of nblk; smem: smem_bytes<TYPE, S, MT, KS>() bytes, 128-byte aligned
@@ -483,6 +488,7 @@ __global__ void __launch_bounds__(MT * KS * 128) dense_tc_kernel(const uint8_t* 
     extern __shared__ __align__(128) uint8_t smem[];
     dense_tc_block<TYPE, S, MT, KS>((int) blockIdx.x, (int) gridDim.x, smem, w, x, y, n_in, n_out, ncols);
 #elif defined(__CUDA_ARCH__)
+    (void) dtc_iq4nl;   // (a MAIN_OLDER pass: the table is read by the sm_90+ kernels only)
     __trap();
 #endif
 }
@@ -1504,13 +1510,16 @@ void launch_wide_one(const void* w, const void* x, float* y, int n_in, int n_out
 }  // namespace
 #ifndef FZ_DEV_ONLY   // host side: another translation unit (the mid chain) takes only the device code
 
+// (an older main card has no TMA and no code for these kernels' bodies: never supported there, so every caller takes
+// native_mmvq / the plain GDN and QSA kernels; older_main.hpp)
 bool dense_tc_supported(int t, int n_in) noexcept {
+    if (basalt::core::older_paths()) return false;
     return n_in > 0 && n_in % 512 == 0 &&
            (t == 12 || t == 13 || t == 14 || t == 23 || t == 11 || t == 42 || t == 8 || t == kNativeI8Row);
 }
 
 bool dense_tc_supported(int t, int n_in, int n_out, const void* w) noexcept {
-    if (t == 21) return n_in > 0 && n_in % 512 == 0 && n_out > 0 && one_ok<21>(w, n_in, n_out);
+    if (t == 21) return !basalt::core::older_paths() && n_in > 0 && n_in % 512 == 0 && n_out > 0 && one_ok<21>(w, n_in, n_out);
     return dense_tc_supported(t, n_in);
 }
 
@@ -1586,6 +1595,7 @@ void dense_tc(int type, const void* w, const void* x, float* y, int n_in, int n_
 }
 
 bool dense_tc_pair_supported(int t0, int t1, int n_in) noexcept {
+    if (basalt::core::older_paths()) return false;
     auto ok = [&](int t) {
         return t == 12 || t == 13 || t == 14 || t == 21 || t == 23 || t == 11 || t == 42 || t == 8 || t == kNativeI8Row;
     };

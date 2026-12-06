@@ -5,6 +5,7 @@
 #include "basalt/core/load_progress.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/core/diag.hpp"
+#include "basalt/core/older_main.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/models/qwen4exp/decode/gdn_head_split.hpp"
 #include "basalt/core/on_device.hpp"
@@ -31,6 +32,9 @@ namespace basalt::core {
 
 bool Verifier::tile_layer(int64_t l) const {
     if (!ar_on() || g_ == nullptr || g_->dense() || l < 0) return false;
+    // the tile kernels (kernels_tile: E2M1 conversions, TMA) are sm_120a only: an older main card runs the grouped
+    // dp4a kernels, as a card whose experts are not all resident does
+    if (older_paths()) return false;
     const auto& lay = basalt::kernels::cpu::expert_layout();
     if (!lay.native || (size_t) l >= lay.fmt.size()) return false;
     const auto& f = lay.fmt[(size_t) l];
