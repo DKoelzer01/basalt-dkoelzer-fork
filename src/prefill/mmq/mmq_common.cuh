@@ -26,7 +26,7 @@
 #include "basalt/ggml/ggml_common.h"
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 750
-#error "the MMQ kernels are built for compute capability 8.9 (an Ada peer) and 12.0 only"
+#error "the MMQ kernels are built for compute capability 7.5, 8.6 and 8.9 (a peer) and 12.0 only"
 #endif
 
 #define WARP_SIZE 32
