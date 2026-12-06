@@ -10,6 +10,7 @@ Everything else, and every upstream document, is upstream's.
 | Phase temperature | a thinking reply samples its thinking and its answer at their own temperatures | `--think-temperature T`, `--answer-temperature T` (also per request: `think_temperature`, `answer_temperature`) |
 | peer512 | in peer mode the device-planned MoE tail also takes 512-wide experts (Qwen4-35B-A3B), instead of falling back to host planning | none (peer mode) |
 | R5 | the peer kernel's rings hold 16 rows (8 routed experts), so a peer round is no longer capped at 12 rows | none (peer mode) |
+| Upstream PR #1681 (unmerged, head a6a616f2, by poakes28) | full draft windows give a round's spare rows out when every slot drafts (3 slots over 8 rows: 3, 3, 2 instead of 2, 2, 2); rounds that divide evenly are unchanged | none (always on) |
 | Older main card | `-DMAIN_OLDER=86;89` lets an RTX 30/40 card be the main card (Qwen4 models, `serve` only, prompts through decode windows); no drafter by default | `-DMAIN_OLDER=89` (build), `--exp older_mtp=1` (MTP drafter, experimental), `--exp older_paths=1` (an sm_120 card takes the older card's paths, for testing) |
 
 The model pack (`.basalt` file) is given separately; its path is the first argument of `bin/basalt serve`.
