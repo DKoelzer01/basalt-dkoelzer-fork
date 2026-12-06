@@ -15,7 +15,13 @@ public:
     basalt::model::Result prefill_chunk(const basalt::model::PrefillRequest& r) override;
     void end_prompt() override;
     void admissions_follow(bool more) override { e_.keep_own_ = more; }
-    int prefill_window_rows() const override { return 0; }
+    // --exp concurrent_read=1: while other slots decode, a read of at least prefill_beside_rows() tokens goes on the serving
+    // loop's worker thread beside their windows in one piece (the grid never cuts it; the prompt path chunks it itself).
+    // Off (the default) and with no other slot decoding: 0, a read owns the card and the slots wait for it, as before.
+    static constexpr int kConcurrentGrid = 1 << 30;
+    int prefill_window_rows() const override { return e_.concurrent_reads() ? kConcurrentGrid : 0; }
+    int prefill_alone_rows() const override { return 0; }   // alone: one exclusive piece, the same chunks and bits as off
+    int prefill_beside_rows() const override { return e_.concurrent_beside_rows(); }
     basalt::model::Result prepare() override { return {}; }
     int batch_rows() const override;
     int round_rows(int slots) const override;

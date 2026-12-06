@@ -5,6 +5,8 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_session.hpp"
 
+#include <chrono>
+
 namespace basalt::models::qwen4exp::serve {
 
 using basalt::model::Result;
@@ -389,6 +391,22 @@ Result QfnSession::set_history(const int32_t* tokens, int64_t n) {
 // lent from the expert cache for the part and stay lent until end_prompt, while the read goes on in more parts.
 Result QfnSession::prefill_chunk(const basalt::model::PrefillRequest& r) {
     std::string err;
+    if (r.beside && e_.concurrent_reads()) {   // --exp concurrent_read=1: on the serving loop's worker, beside the windows
+        bool zeroed = true;
+        basalt::model::beside_on_serving([&] {   // the slot's state and the routing count: between two rounds
+            if (r.pos == 0 && !e_.zero_slot(b_, err)) { zeroed = false; return; }
+            if (!reading_ && !e_.drive.d.usage.empty() && e_.stages.empty()) e_.sp.route_hist_reset();
+            reading_ = true;
+        });
+        if (!zeroed) return {Status::Error, err};
+        const int64_t rc = e_.slot_read_beside(b_, r, err, this);
+        // (diagnosis: what the serving thread does next - the checkpoint, end_prompt, the admission - logs too)
+        basalt::log::info("basalt batch", "concurrent read: slot %d's part [%lld, %lld) returns %s%s%s", b_, (long long) r.pos,
+                          (long long) (r.pos + r.n_tokens), rc == 0 ? "ok" : "failed", rc == 0 ? "" : ": ", rc == 0 ? "" : err.c_str());
+        if (rc == 0) return {};
+        if (r.stop && r.stop()) return {};
+        return {Status::Error, err};
+    }
     if (r.pos == 0 && !e_.zero_slot(b_, err)) return {Status::Error, err};
     if (!reading_ && !e_.drive.d.usage.empty() && e_.stages.empty()) e_.sp.route_hist_reset();   // counts this prompt's routing for the usage seed
     reading_ = true;
@@ -402,7 +420,13 @@ void QfnSession::end_prompt() {
     if (!reading_) return;
     reading_ = false;
     std::string err;
+    const bool cr_log = e_.concurrent_reads();   // (diagnosis, --exp concurrent_read=1 only)
+    const auto f0 = std::chrono::steady_clock::now();
+    if (cr_log) basalt::log::info("basalt batch", "concurrent read: slot %d's prompt ends (read_finish)", b_);
     if (!e_.read_finish(b_, err)) basalt::log::warn("basalt serve", "the prompt path's buffers: %s", err.c_str());
+    if (cr_log)
+        basalt::log::info("basalt batch", "concurrent read: slot %d's read_finish took %.1f ms", b_,
+                          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - f0).count());
     // the prompt's pictures are read: the slot's text cells rotate by the shifted identity rows, and its range of the
     // image position table is the next picture read's
     if (!e_.mrope_host.empty()) (void) e_.vis_set(b_, e_.vis_slot[(size_t) b_].imgs, false, err);

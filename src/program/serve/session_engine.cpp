@@ -1693,6 +1693,8 @@ basalt::model::Result SessionRequest::read_beside(basalt::model::PrefillRequest&
     credit.store(basalt::model::step_tokens(rt_.last_round_rows));
     basalt::model::beside_waiting().store(false);
     while (!done.load(std::memory_order_acquire)) {
+        // what the chunk hands this thread (a model's work on state the windows share) runs between two rounds
+        if (basalt::model::beside_serve_mail()) continue;
         if (!failed && rt_.batch_running() && rt_.beside_window_ready()) {
             // the next round once the chunk has spent most of this step's share (or waits for credit): its last slices
             // overlap the round
