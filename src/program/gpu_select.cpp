@@ -174,7 +174,7 @@ std::string arch_name(const GpuCard& c) { return "sm_" + std::to_string(c.cc_maj
 // The main GPU runs the model's decode kernels (NVFP4 tensor cores, Blackwell instructions) — this build's compute capability only.
 // A peer GPU runs only the expert tier's standard CUDA kernels (Q8_1/Q2_0 rows, shared-memory rings,
 // doorbells), which a build with -DPEER_ADA=ON also compiles for sm_89 (Ada).
-// A -DMAIN_OLDER build also takes an older main card (cuda_cc.hpp: sm_86/89, sm_75) that it carries main-kernel code
+// A -DMAIN_OLDER build also takes an older main card (cuda_cc.hpp: sm_86/89) that it carries main-kernel code
 // for; such a card runs alone (phase 1: decode windows, no drafter, no peer or stages).
 bool gpu_main_supported(const GpuCard& c) { return c.cc_major == 0 || core::cuda_cc_main_ok(c.cc_major, c.cc_minor); }
 namespace {
@@ -232,10 +232,12 @@ GpuChoice choose_gpus(const GpuSpec& spec, GpuMode mode, const std::string& shar
     // the main card runs the model's own kernels: this build's compute capability (or a MAIN_OLDER one)
     if (known && !gpu_main_supported(visible[(size_t) c.cards[0]])) {
         const GpuCard& m = visible[(size_t) c.cards[0]];
-        const bool older = (m.cc_major == 8 && m.cc_minor >= 6) || (m.cc_major == 7 && m.cc_minor == 5);
+        const bool older = m.cc_major == 8 && m.cc_minor >= 6;
+        const bool turing = m.cc_major == 7 && m.cc_minor == 5;
         return refuse("gpu " + shown + ": " + gpu_label(visible, c.cards[0]) + " is " + arch_name(m) +
                       "; the main card must be compute capability " + core::cuda_cc_main_list() +
-                      (older ? " (an RTX 20/30/40 main card needs a build with -DMAIN_OLDER=86;89;75)" : ""));
+                      (older ? " (an RTX 30/40 main card needs a build with -DMAIN_OLDER=86;89)"
+                             : turing ? " (an RTX 20 card can serve as a peer beside an RTX 30/40/50 main card, not as the main card)" : ""));
     }
     // an older main card (a MAIN_OLDER build) runs alone: its peer, split and tensor routes are not built yet
     if (known && c.cards.size() > 1) {
