@@ -32,12 +32,14 @@ inline constexpr int kVerifySegMaxT = 8;
 inline constexpr int kMaxBatchSlots = 64;
 /// Rows of a window the device-planned MoE tail (dec_moe) holds: its planners take one entry a thread of a block, kDmCap of
 /// them (kDmCap / 10 rows of the model's 10 routed experts); a batch window of more rows plans its experts on the host.
+/// The peer kernel's GDN mixer item (the mixer split) is built for this many rows.
 inline constexpr int kVerifyDmMaxT = 12;
 /// The rows of a batch window whose experts the host plans (not every expert resident): the host dispatch's fixed
 /// tables (expert_dispatch.cpp's kMaxWindowRows).
 inline constexpr int kVerifyHostMaxT = 64;
-/// Rows of a window the device-planned tail holds on one card (no peer card, whose kernel is built for kVerifyDmMaxT): its
-/// planners' kDmCap entries at the model's routed experts, at most this many (8 routed experts: kDmCap / 8).
+/// Rows of a window the device-planned tail holds: its planners' kDmCap entries at the model's routed experts, at most
+/// this many (8 routed experts: kDmCap / 8).  The peer kernel's expert rings are built for this many rows too (its ring
+/// rows, DmShared's group rows); with the GDN mixer split a peer window keeps kVerifyDmMaxT rows.
 inline constexpr int kVerifyDmMaxRows = 16;
 /// Entries of one expert group the grouped GPU kernels take (s2_expert_grouped.cu): a plan splits an expert that more
 /// rows of a window route to into several groups of one blob.

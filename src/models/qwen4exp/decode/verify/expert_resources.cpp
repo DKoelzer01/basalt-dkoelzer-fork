@@ -79,9 +79,10 @@ bool Verifier::dm_init(std::string& err) {
     const ModelGeometry& g = *g_;
     const auto& lay = basalt::kernels::cpu::expert_layout();
     const char* why = nullptr;
-    // the peer card's kernel holds kVerifyDmMaxT rows; CUDA0's own planners kDmCap entries
+    // the planners take kDmCap entries, kVerifyDmMaxRows rows at most; the peer card's kernel is built for as many
+    // (with the GDN mixer split, which gs_init takes below, its mixer item holds kVerifyDmMaxT)
     const bool peers = peer_ != nullptr || !xpeers_.empty();
-    const int rows = peers ? (int) kVerifyDmMaxT : std::min((int) kVerifyDmMaxRows, (int) (kDmCap / std::max<int64_t>(1, ss_->k)));
+    const int rows = std::min((int) kVerifyDmMaxRows, (int) (kDmCap / std::max<int64_t>(1, ss_->k)));
     if (!lay.native) why = "the experts are not a native pack";
     else if (all_resident_) why = "every expert is resident";
     else if (hits_.h_res == nullptr) why = "no host residency table";
@@ -238,6 +239,9 @@ bool Verifier::dm_init(std::string& err) {
     if (d->pdev >= 0) {
         hs_init();
         gs_init();
+        // the split's mixer item on the peer (dm_peer_kernel's MIX build) holds kVerifyDmMaxT rows: its windows stay
+        // at that many (the buffers above, sized for more, still fit)
+        if (gs_mixl_ != nullptr && dm_rows_ > (int) kVerifyDmMaxT) dm_rows_ = (int) kVerifyDmMaxT;
     }
     if (cpu_warm && codes_ok) {
         CpuWarm* w = new CpuWarm;
@@ -288,7 +292,7 @@ bool Verifier::dm_init(std::string& err) {
     if (d->pdev >= 0) {
         served = ", the peer card served by a persistent kernel (" + std::to_string(d->pblocks) + " blocks";
         for (const DecMoe::XPeer& x : d->xp) served += ", then " + std::to_string(x.pblocks) + " on CUDA" + std::to_string(x.dev);
-        served += ")";
+        served += "; windows of up to " + std::to_string(dm_rows_) + " rows)";
     }
     basalt::log::info("basalt verify", "the MoE tail planned on the device%s", served.c_str());
     if (d->warm != nullptr)

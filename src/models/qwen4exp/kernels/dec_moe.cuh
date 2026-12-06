@@ -12,6 +12,7 @@ namespace {
 
 constexpr int kDmThreads = 256;
 static_assert(kVerifyDmMaxT * 10 <= kDmCap, "a window of the tail's rows fits its entry tables");
+static_assert(kVerifyDmMaxRows * 8 <= kDmCap && kDmCap <= kDmThreads, "a peer ring's rows at 8 routed experts fit its entry tables");
 
 __device__ __forceinline__ unsigned long long dm_clock() {
     unsigned long long t;
@@ -940,12 +941,14 @@ __device__ __forceinline__ void dm_down_item(const uint8_t* rows, int e0, int e1
 }
 
 constexpr int kDmMaxEnt = kVerifyDmMaxT;   // entries of one group: at most one per token
+// DmShared's entries of one group (the peer kernel's rings, whose windows hold up to kVerifyDmMaxRows rows; one entry a token)
+constexpr int kDmPeerMaxEnt = kVerifyDmMaxRows;
 constexpr int kDmSpan = 64;               // down rows per work item
 
 struct DmShared {
     alignas(16) uint32_t grid[2048];                       // the format's codebook grid (stage_iq_grid)
-    alignas(16) block_q8_1 hq[kDmMaxEnt * 20];             // one group's SwiGLU rows (n_ff == 640)
-    alignas(16) float out[kDmMaxEnt * kDmSpan];            // one item's rows per entry
+    alignas(16) block_q8_1 hq[kDmPeerMaxEnt * 20];         // one group's SwiGLU rows (n_ff <= 640: n_ff / 32 blocks an entry)
+    alignas(16) float out[kDmPeerMaxEnt * kDmSpan];        // one item's rows per entry
     int32_t ids[kDmCap], kind[kDmCap], first[kDmCap], cnt[kDmCap], gstart[kDmCap], gidx[kDmCap], pos[kDmCap];
     int32_t start[kDmCap + 1], tok[kDmCap], dst[kDmCap];
     unsigned long long gptr[kDmCap];
