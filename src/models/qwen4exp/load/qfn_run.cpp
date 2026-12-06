@@ -1,9 +1,12 @@
 // The whole start of a Flash-Next engine, in order: its stack frames hold the resources while the server runs.
 #include <cuda_runtime.h>
 
+#include <limits>
+
 #include "basalt/core/diag.hpp"
 #include "basalt/core/cuda_cc.hpp"
 #include "basalt/core/device.hpp"
+#include "basalt/core/older_main.hpp"
 #include "basalt/core/prompt_stage.hpp"
 #include "basalt/core/shipped_profiles.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
@@ -76,7 +79,18 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         if (o.drafter == "dflash2" && !block)
             return fatal_start_error(o.model + (srcs.dflash2.empty() ? " has no dflash2 section" : ": --drafter dflash2 runs without a layer split"));
         if (o.drafter == "mtp" && !has_mtp) return fatal_start_error(o.model + " has no MTP drafter");
-        if (block) o.dflash2 = o.model;
+        // an older main card (a MAIN_OLDER build, older_main.hpp; or --exp older_paths=1), phase 1: no drafter (both
+        // drafters' heads and kernels are sm_120a), --serve only, every request read through decode windows (the
+        // prompt path's GEMMs are sm_120a too): --spec 0 and no --short-read limit
+        if (basalt::core::older_paths_dev(0)) {
+            if (!o.drafter.empty()) return fatal_start_error("--drafter " + o.drafter + ": an older main card runs no drafter in this build");
+            if (!o.serve) return fatal_start_error(o.model + ": an older main card runs --serve only in this build (its prompts read through decode windows)");
+            if (o.spec_given && o.spec != 0)
+                basalt::log::warn("basalt generate", "--spec %d: an older main card decodes without speculation (--spec 0)", o.spec);
+            o.spec = 0;
+            o.short_read = std::numeric_limits<int64_t>::max();
+            basalt::log::info("basalt generate", "older main card: no drafter, --spec 0, prompts through decode windows");
+        } else if (block) o.dflash2 = o.model;
         else if (has_mtp) o.mtp = o.model;
         // the expert profile: the one --expert-profile names, else the engine's for this model when it has one
         uint64_t prof_bytes = 0;
