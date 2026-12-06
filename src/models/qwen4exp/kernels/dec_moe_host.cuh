@@ -282,9 +282,11 @@ bool dec_moe_formats_ok(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, i
 #undef DM_PAIR_OK
         default: break;
     }
-    // the peer's persistent kernel is built for 640-wide experts (its SwiGLU rows and down items); CUDA0's own share
-    // runs the grouped kernels, which take the widths native_expert_supported names
-    const bool width = peer ? n_ff == 640 : native_expert_supported(gu_type, d_type, n_embd, n_ff);
+    // the peer's persistent kernel holds SwiGLU rows of up to 640 values an entry (DmShared::hq); its down items run
+    // the 640-wide bodies at that width and the generic warp-a-row body at any narrower one (dm_down_item).  CUDA0's
+    // own share runs the grouped kernels, which take the widths native_expert_supported names
+    const bool width = peer ? n_ff == 640 || (n_ff < 640 && n_ff % 32 == 0 && native_expert_supported(gu_type, d_type, n_embd, n_ff))
+                            : native_expert_supported(gu_type, d_type, n_embd, n_ff);
     return pair && gu && d && width && n_embd % 256 == 0 && !iq_old_kernels() && !native_grouped_v1();
 }
 
