@@ -264,12 +264,12 @@ DeviceInfo device_info(int ordinal) {
     check(cudaDriverGetVersion(&d.driver_version), "cudaDriverGetVersion");
     check(cudaRuntimeGetVersion(&d.runtime_version), "cudaRuntimeGetVersion");
 
-    // The binary holds code for one compute capability only; a card of another compute capability is refused here rather than failing
-    // at its first kernel launch.
-    if (!cuda_cc_is_ours(d.cc_major, d.cc_minor)) {
+    // The binary holds main code for one compute capability (and a MAIN_OLDER build's older ones); a card of another
+    // compute capability is refused here rather than failing at its first kernel launch.
+    if (!cuda_cc_main_ok(d.cc_major, d.cc_minor)) {
         throw CudaError("device " + d.name + " reports compute capability " + std::to_string(d.cc_major) + "." +
                             std::to_string(d.cc_minor) + "; this build needs an NVIDIA GPU of compute capability " +
-                            cuda_cc_dotted(),
+                            cuda_cc_main_list(),
                         -1);
     }
     return d;
