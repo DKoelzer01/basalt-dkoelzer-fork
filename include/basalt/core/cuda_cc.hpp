@@ -21,15 +21,12 @@ inline constexpr int kCudaCCMinor = kCudaCC % 10;
 inline constexpr bool cuda_cc_is_ours(int major, int minor) { return major == kCudaCCMajor && minor == kCudaCCMinor; }
 
 /// Whether a card of compute capability major.minor is an older main card this build carries main-kernel code for
-/// (cmake -DMAIN_OLDER=86;89;75). A cubin runs on its own major at an equal or higher minor, so sm_86 code also
-/// serves an 8.9 card. Such a card takes the older routes (core/older_main.hpp), never the sm_120a libraries.
+/// (cmake -DMAIN_OLDER=86;89; CMake refuses 75). A cubin runs on its own major at an equal or higher minor, so sm_86
+/// code also serves an 8.9 card. Such a card takes the older routes (core/older_main.hpp), never the sm_120a libraries.
 inline constexpr bool cuda_cc_is_older_main(int major, int minor) {
     (void) major;
     (void) minor;
     return false
-#if defined(BASALT_MAIN_OLDER_75)
-           || (major == 7 && minor >= 5)
-#endif
 #if defined(BASALT_MAIN_OLDER_86)
            || (major == 8 && minor >= 6)
 #endif
@@ -44,16 +41,13 @@ inline constexpr bool cuda_cc_main_ok(int major, int minor) {
     return cuda_cc_is_ours(major, minor) || cuda_cc_is_older_main(major, minor);
 }
 
-/// The capabilities a main card may have, for messages: "12.0" or "12.0, 8.6+, 7.5+".
+/// The capabilities a main card may have, for messages: "12.0" or "12.0, 8.6/8.9".
 inline std::string cuda_cc_main_list() {
     std::string s = std::to_string(kCudaCCMajor) + "." + std::to_string(kCudaCCMinor);
 #if defined(BASALT_MAIN_OLDER_86)
     s += ", 8.6/8.9";
 #elif defined(BASALT_MAIN_OLDER_89)
     s += ", 8.9";
-#endif
-#if defined(BASALT_MAIN_OLDER_75)
-    s += ", 7.5";
 #endif
     return s;
 }

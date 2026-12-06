@@ -28,13 +28,20 @@ option(WERROR "Treat compiler warnings as errors" OFF)
 # Optional peer architectures: building the peer-tier kernels for sm_89 (Ada) in addition to sm_120
 # allows a non-Blackwell card to serve as the expert tier, but adds build time.
 option(PEER_ADA "Compile peer kernels for sm_89 (Ada) in addition to sm_120" OFF)
-# Older main cards: MAIN_OLDER is a list of older compute capabilities (86, 89, 75) whose code every main-kernel target
+# Older main cards: MAIN_OLDER is a list of older compute capabilities (86, 89) whose code every main-kernel target
 # also carries, beside the sm_120 code (unchanged). The sm_120a libraries (FP4/FP8 block-scaled MMA, TMA GEMMs) stay
 # Blackwell-only; on an older main card the host gates (core/older_main.hpp) route around them. Empty: off.
-set(MAIN_OLDER "" CACHE STRING "Older main-card capabilities to compile the main kernels for too (e.g. 86;89;75)")
+# 75 (RTX 20) is refused: the main kernels use sm_80 mma and cp.async (gqa_attn and others) and BF16; a Turing card
+# serves as a peer instead (PEER_ADA / the peer kernels), beside an RTX 30/40/50 main card.
+set(MAIN_OLDER "" CACHE STRING "Older main-card capabilities to compile the main kernels for too (86;89)")
 foreach(_cc IN LISTS MAIN_OLDER)
-  if(NOT _cc MATCHES "^(75|86|89)$")
-    message(FATAL_ERROR "MAIN_OLDER '${MAIN_OLDER}': each entry must be 75, 86 or 89")
+  if(_cc STREQUAL "75")
+    message(FATAL_ERROR "MAIN_OLDER '${MAIN_OLDER}': 75 (RTX 20, Turing) cannot be the main card. The main kernels need "
+                        "sm_80 (mma.sync m16n8k16/k32 and cp.async in gqa_attn and others) and BF16, which 7.5 lacks. "
+                        "Use an RTX 30/40/50 main card (MAIN_OLDER=86;89) with the Turing card as a peer.")
+  endif()
+  if(NOT _cc MATCHES "^(86|89)$")
+    message(FATAL_ERROR "MAIN_OLDER '${MAIN_OLDER}': each entry must be 86 or 89")
   endif()
   add_compile_definitions(BASALT_MAIN_OLDER_${_cc}=1)
 endforeach()
