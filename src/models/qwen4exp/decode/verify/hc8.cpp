@@ -10,8 +10,11 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/log.hpp"
+#include "basalt/core/older_main.hpp"
 #include <algorithm>
 #include <cmath>
+#include <cstring>
+#include <fstream>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -72,12 +75,68 @@ void fp8_read_into(const HcFp8Copy& c, uint8_t* at, LoadPlan& reads) {
     reads.add(it);
     basalt::kernels::hc_fp8_mix_register(at, at, (const uint16_t*) (at + fp8_codes_room(c)));
 }
+
+// An older main card (older_main.hpp) has no FP8 tensor cores below 8.9 and no code for the sm_120a FP8 mix chain:
+// it holds each E4M3 row as a BF16 matrix (code x row scale, rounded once to BF16), never registered with hc_fp8_mix,
+// so the readers take their BF16 route (q4_a3b::fused_gr_read_multi, gr_read's MMVF). Twice the VRAM of the codes.
+bool hc_bf16_copies() { return older_paths(); }
+uint64_t bf16_room(const HcFp8Copy& c) { return ((uint64_t) c.rows * c.cols * 2 + 255) & ~255ull; }
+uint64_t hc_room(const HcFp8Copy& c) { return hc_bf16_copies() ? bf16_room(c) : fp8_room(c); }
+// an E4M3 (fn) code as a float: exact (bias 7, no infinities, S.1111.111 is NaN)
+float e4m3_value(uint8_t b) {
+    const int e = (b >> 3) & 15, m = b & 7;
+    float v;
+    if (e == 15 && m == 7) v = std::nanf("");
+    else if (e == 0) v = std::ldexp((float) m, -9);
+    else v = std::ldexp((float) (8 + m), e - 10);
+    return (b & 0x80) ? -v : v;
+}
+float bf16_value(uint16_t h) {
+    const uint32_t u = (uint32_t) h << 16;
+    float f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+uint16_t bf16_round(float f) {   // round to nearest even
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    if (std::isnan(f)) return 0x7FC0;
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return (uint16_t) (u >> 16);
+}
+// read the copy's codes and scales from the pack now and write its BF16 matrix to `at` on the current device
+bool bf16_read_into(const HcFp8Copy& c, uint8_t* at, std::string& err) {
+    const uint64_t n = (uint64_t) c.rows * c.cols;
+    std::vector<uint8_t> codes(n);
+    std::vector<uint16_t> scales(c.rows);
+    std::ifstream f(c.path, std::ios::binary);
+    const bool read = f && f.seekg((std::streamoff) c.codes) && f.read((char*) codes.data(), (std::streamsize) n) &&
+                      f.seekg((std::streamoff) c.scales) && f.read((char*) scales.data(), (std::streamsize) c.rows * 2);
+    if (!read) {
+        err = "hc_fp8: cannot read the FP8 rows from " + c.path;
+        return false;
+    }
+    std::vector<uint16_t> out(n);
+    for (uint32_t r = 0; r < c.rows; ++r) {
+        const float s = bf16_value(scales[r]);
+        for (uint32_t k = 0; k < c.cols; ++k) {
+            const uint64_t i = (uint64_t) r * c.cols + k;
+            out[i] = bf16_round(e4m3_value(codes[i]) * s);
+        }
+    }
+    if (cudaMemcpy(at, out.data(), n * 2, cudaMemcpyHostToDevice) != cudaSuccess) {
+        cudaGetLastError();
+        err = "hc_fp8: the BF16 copy's upload failed";
+        return false;
+    }
+    return true;
+}
 }  // namespace
 
 uint64_t hc_fp8_bytes(int64_t lb, int64_t le) {
     uint64_t total = 0;
     for (const auto& [name, c] : hc_fp8_all())
-        if (fp8_held(name, lb, le)) total += fp8_room(c);
+        if (fp8_held(name, lb, le)) total += hc_room(c);
     return total;
 }
 
@@ -87,6 +146,27 @@ bool hc_fp8_place(WeightTable& wt, int64_t lb, int64_t le, uint8_t* at, LoadPlan
         cudaGetLastError();
         err = "hc_fp8: no room for " + std::to_string(bytes >> 20) + " MiB of FP8 hyper-connection matrices";
         return false;
+    }
+    if (hc_bf16_copies()) {   // an older main card: BF16 matrices, written now
+        for (const auto& [name, c] : hc_fp8_all()) {
+            if (name.rfind("mtp.", 0) == 0) continue;
+            if (!fp8_held(name, lb, le)) {
+                if (!wt.add_fp8(name, c.cols, c.rows, nullptr, nullptr)) {
+                    err = "hc_fp8: " + name + " is in the dense pool too";
+                    return false;
+                }
+                continue;
+            }
+            if (!bf16_read_into(c, at, err)) return false;
+            if (!wt.add_bf16(name, c.cols, c.rows, at)) {
+                err = "hc_fp8: " + name + " is in the dense pool too";
+                return false;
+            }
+            at += bf16_room(c);
+        }
+        basalt::log::info("basalt hc8", "older main card: the FP8 hyper-connection rows as BF16 matrices, %.0f MiB of VRAM",
+                          (double) bytes / 1048576.0);
+        return true;
     }
     for (const auto& [name, c] : hc_fp8_all()) {
         if (name.rfind("mtp.", 0) == 0) continue;
@@ -107,6 +187,7 @@ bool hc_fp8_place(WeightTable& wt, int64_t lb, int64_t le, uint8_t* at, LoadPlan
 const uint8_t* hc_fp8_draft(const std::string& name, int rows, int cols, LoadPlan& reads) {
     const HcFp8Copy* c = hc_fp8_find(name, rows, cols);
     uint8_t* at = nullptr;
+    if (hc_bf16_copies()) return nullptr;   // the drafter is off on an older main card (phase 1)
     if (c == nullptr || cudaMalloc((void**) &at, fp8_room(*c)) != cudaSuccess) {
         cudaGetLastError();
         return nullptr;
@@ -142,7 +223,7 @@ uint64_t Verifier::hc8_plan_bytes(const std::function<bool(const std::string&)>&
     uint64_t total = 0;
     if (hc_fp8_loaded()) {   // the 2048-wide shape: the FP8 copies are the matrices' only form
         for (const auto& [name, c] : hc_fp8_all())
-            if (name.rfind("mtp.", 0) != 0 && has(name)) total += fp8_room(c);
+            if (name.rfind("mtp.", 0) != 0 && has(name)) total += hc_room(c);
         return total;
     }
     if (!basalt::kernels::hc8_enabled()) return 0;
