@@ -523,6 +523,13 @@ __global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(S) rec_tree32_kernel
     cg::cluster_group cl = cg::this_cluster();
     rec_block<32, NJ, false>(a, T, blockIdx.x / 4, blockIdx.x % 4, sm, &cl);
 }
+#else
+// below sm_90 (a peer or an older main card's code): the cluster kernels are stubs the host never launches there
+// (record_gdn takes the split or unfused recurrence on an older main card, older_main.hpp)
+template<int MAXT, int NJ>
+__global__ void __launch_bounds__(S) rec_kernel(const DecRecArgs, int) { __trap(); }
+template<int NJ>
+__global__ void __launch_bounds__(S) rec_tree32_kernel(const DecRecArgs, int) { __trap(); }
 #endif  // !DM_REC_NO_CLUSTERS
 
 template<int MAXT, int NJ>
@@ -569,7 +576,14 @@ __global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(S) rec_seg_kernel(co
     cg::cluster_group cl = cg::this_cluster();
     rec_block<MAXT, NJ, false>(seg_args(a0, r, state_off, dst, off_c, off_hv), r.n, blockIdx.x / 4, blockIdx.x % 4, sm, &cl);
 }
+#else
+template<int MAXT, int NJ>
+__global__ void __launch_bounds__(S) rec_seg_kernel(const DecRecArgs, const SegRow*, size_t, const SegDst*, size_t, size_t) {
+    __trap();
+}
+#endif  // !DM_REC_NO_CLUSTERS
 
+// (the two kernels below use no cluster: every build carries them)
 // rec_split_kernel over a segmented window (rec_seg_kernel's rows), without clusters (a cluster launch keeps at most two
 // blocks on an SM whatever its size, too few for two segments' heads in one wave), the gates from dec_gdn_gates (every
 // block of a head computing them would read each row's activations four times)
@@ -602,7 +616,6 @@ __global__ void __launch_bounds__(128) gates_kernel(const DecRecArgs a, int n_to
     ab_pair<NJ>(a, wab, t, lane, dt, sa, al, be);
     if (lane == 0) { gates[(size_t) t * a.h_v + gh] = al; gates[((size_t) n_tok + t) * a.h_v + gh] = be; }
 }
-#endif  // !DM_REC_NO_CLUSTERS
 
 // one warp per (token, value head): the head's four 32-value sums of squares in rank order, then norm_q8 per rank
 __global__ void __launch_bounds__(128) rec_norm_kernel(const DecRecArgs a, int T) {

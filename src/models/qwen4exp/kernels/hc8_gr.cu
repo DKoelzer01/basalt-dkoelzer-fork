@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include "basalt/log.hpp"
+#include "basalt/core/older_main.hpp"
 
 namespace basalt::kernels {
 namespace {
@@ -93,6 +94,9 @@ __host__ __device__ constexpr int log2_of(int p) { return p <= 1 ? 0 : 1 + log2_
 // threads consecutive slices (every load coalesced).  Cluster 0 writes rs.
 template <int TT>
 __device__ void hc8_down(const Hc8Gr& p, int c, int grp) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900   // no clusters on an older card: hc8_gr_read_multi refuses there
+    __trap();
+#else
     namespace cg = cooperative_groups;
     constexpr int NW = DOWN_THREADS / 32;
     __shared__ float red[NW][DOWN_ROWS + 1][TT];   // the rows' dot products, then the sum of squares
@@ -190,6 +194,7 @@ __device__ void hc8_down(const Hc8Gr& p, int c, int grp) {
     if (grp == 0 && c < p.hc && threadIdx.x < TT)
         p.rs[t0 + threadIdx.x][c] = rsqrtf(part[DOWN_ROWS][threadIdx.x] / (float) p.n + p.eps);
     cl.sync();   // the other CTAs have read this one's partials
+#endif
 }
 template <int TT>
 __global__ void __cluster_dims__(MAX_HC, 1, 1) __launch_bounds__(DOWN_THREADS) hc8_down_kernel(Hc8Gr p) {
@@ -314,6 +319,10 @@ bool hc8_gr_read_multi(const FusedGrArgs* a, int n_tok, int64_t n_embd, int64_t 
     if (!hc8_enabled() || n_tok < 1 || a == nullptr) return false;
     Hc8View vd, vu, vi;
     if (!hc8_view(a[0].w_down, vd)) return false;
+    if (basalt::core::older_paths()) {   // hc8_down is a cluster kernel (a 2048-wide model reads BF16 rows there, hc8.cpp)
+        basalt::log::error("basalt", "hc8_gr_read: the 8-bit hyper-connection copies need an sm_120 main card in this build");
+        std::exit(1);
+    }
     const bool inj = a[0].w_inject != nullptr;
     const int64_t D = n_embd * hc;
     const bool have = hc8_view(a[0].w_up, vu) && (!inj || hc8_view(a[0].w_inject, vi));
