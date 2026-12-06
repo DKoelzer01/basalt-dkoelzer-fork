@@ -174,7 +174,13 @@ std::string arch_name(const GpuCard& c) { return "sm_" + std::to_string(c.cc_maj
 // The main GPU runs the model's decode kernels (NVFP4 tensor cores, Blackwell instructions) — this build's compute capability only.
 // A peer GPU runs only the expert tier's standard CUDA kernels (Q8_1/Q2_0 rows, shared-memory rings,
 // doorbells), which a build with -DPEER_ADA=ON also compiles for sm_89 (Ada).
-bool gpu_main_supported(const GpuCard& c) { return c.cc_major == 0 || core::cuda_cc_is_ours(c.cc_major, c.cc_minor); }
+// A -DMAIN_OLDER build also takes an older main card (cuda_cc.hpp: sm_86/89, sm_75) that it carries main-kernel code
+// for; such a card runs alone (phase 1: decode windows, no drafter, no peer or stages).
+bool gpu_main_supported(const GpuCard& c) { return c.cc_major == 0 || core::cuda_cc_main_ok(c.cc_major, c.cc_minor); }
+namespace {
+// a split or tensor stage runs the main card's prompt kernels too: this build's own capability only
+bool gpu_stage_supported(const GpuCard& c) { return c.cc_major == 0 || core::cuda_cc_is_ours(c.cc_major, c.cc_minor); }
+}  // namespace
 // sm_89 (Ada) is the one older architecture the peer kernels can be compiled for (when built with PEER_ADA);
 // a peer card of any other pre-Blackwell arch (or an sm_89 card without PEER_ADA) is rejected here
 // rather than failing later with 'no kernel image' at the first peer launch.
@@ -223,10 +229,21 @@ GpuChoice choose_gpus(const GpuSpec& spec, GpuMode mode, const std::string& shar
         c.cards.clear();
         return c;
     };
-    // the main card runs the model's own kernels: this build's compute capability only
-    if (known && !gpu_main_supported(visible[(size_t) c.cards[0]]))
-        return refuse("gpu " + shown + ": " + gpu_label(visible, c.cards[0]) + " is " + arch_name(visible[(size_t) c.cards[0]]) +
-                      "; the main card must be " + core::cuda_cc_name());
+    // the main card runs the model's own kernels: this build's compute capability (or a MAIN_OLDER one)
+    if (known && !gpu_main_supported(visible[(size_t) c.cards[0]])) {
+        const GpuCard& m = visible[(size_t) c.cards[0]];
+        const bool older = (m.cc_major == 8 && m.cc_minor >= 6) || (m.cc_major == 7 && m.cc_minor == 5);
+        return refuse("gpu " + shown + ": " + gpu_label(visible, c.cards[0]) + " is " + arch_name(m) +
+                      "; the main card must be compute capability " + core::cuda_cc_main_list() +
+                      (older ? " (an RTX 20/30/40 main card needs a build with -DMAIN_OLDER=86;89;75)" : ""));
+    }
+    // an older main card (a MAIN_OLDER build) runs alone: its peer, split and tensor routes are not built yet
+    if (known && c.cards.size() > 1) {
+        const GpuCard& m = visible[(size_t) c.cards[0]];
+        if (m.cc_major != 0 && !core::cuda_cc_is_ours(m.cc_major, m.cc_minor))
+            return refuse("gpu " + shown + ": " + gpu_label(visible, c.cards[0]) + " is " + arch_name(m) +
+                          ", an older main card: it runs alone in this build (name one card)");
+    }
     // what the settings say about the number of cards
     const size_t count = c.cards.size();
     const std::string mode_text = gpu_mode_name(mode);
@@ -269,7 +286,7 @@ GpuChoice choose_gpus(const GpuSpec& spec, GpuMode mode, const std::string& shar
             if (!gpu_peer_supported(g))
                 return refuse("gpu-mode peer: " + who + " is " + arch_name(g) +
                               (ada ? "; peer takes sm_89 in a -DPEER_ADA=ON build" : "; peer runs on " + core::cuda_cc_name() + " cards"));
-        } else if (!gpu_main_supported(g)) {
+        } else if (!gpu_stage_supported(g)) {
             return refuse("gpu-mode " + mode_text + ": " + who + " is " + arch_name(g) + "; split and tensor run on " + core::cuda_cc_name() + " cards" +
                           (ada ? " (peer takes sm_89 in a -DPEER_ADA=ON build)" : ""));
         }
