@@ -5,6 +5,7 @@
 #include "basalt/models/qwen4exp/kernels/qsa_two_pass.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_seg.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/core/older_main.hpp"
 #include "smem_opt_in.cuh"
 
 #include <cuda_runtime.h>
@@ -1333,7 +1334,7 @@ bool topk_cluster_launch(const float* scores, const int32_t* steps, int64_t nq, 
         int major = 0;
         cudaFuncAttributes fa{};
         const bool code = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-                          major >= 9 &&
+                          major >= 9 && !basalt::core::older_paths_dev(dev) &&   // --exp older_paths=1: as on 8.x
                           cudaFuncGetAttributes(&fa, kern) == cudaSuccess && fa.ptxVersion >= 90 &&
                           fa.binaryVersion >= 90;
         cudaGetLastError();
