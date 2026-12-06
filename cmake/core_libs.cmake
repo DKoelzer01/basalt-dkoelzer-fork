@@ -48,6 +48,11 @@ if(PEER_AMPERE)
   list(APPEND BASALT_PEER_ARCH_FLAGS "--generate-code=arch=compute_86,code=sm_86")
   list(APPEND BASALT_PEER_ARCH_FLAGS "--generate-code=arch=compute_80,code=sm_80")
 endif()
+# fork: sm_75 (Turing, RTX 20) as a peer too; the sources carry arch-guarded fallbacks for what sm_75 lacks
+if(PEER_TURING)
+  add_compile_definitions(BASALT_PEER_TURING=1)
+  list(APPEND BASALT_PEER_ARCH_FLAGS "--generate-code=arch=compute_75,code=sm_75")
+endif()
 if(BASALT_PEER_ARCH_FLAGS)
   set_source_files_properties(
     src/core/device.cu
