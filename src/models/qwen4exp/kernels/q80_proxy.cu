@@ -210,6 +210,54 @@ void q80_mmvq_rows(const void* weights, const int32_t* rows, const void* x_q8_1,
 }
 
 namespace {
+constexpr int kI8Warps = 4;   // rows a block, a warp each
+// i8row_mmvq_rows: a warp per (row, column); a lane takes every 32nd q8_1 block of 32 values (two 16-byte loads of codes)
+__global__ void __launch_bounds__(kI8Warps * WARP) i8row_rows_kernel(const int8_t* __restrict__ codes,
+                                                                     const float* __restrict__ rs,
+                                                                     const int32_t* __restrict__ rows,
+                                                                     const Q81Block* __restrict__ x,
+                                                                     float* __restrict__ y, int n_in, int n_rows) {
+    const int lane = threadIdx.x & 31, r = (int) blockIdx.x * kI8Warps + (int) (threadIdx.x >> 5), c = (int) blockIdx.y;
+    if (r >= n_rows) return;
+    const int32_t id = rows[r] < 0 ? 0 : rows[r];
+    const int nb = n_in / 32;
+    const int4* w = reinterpret_cast<const int4*>(codes + (size_t) id * (size_t) n_in);
+    const Q81Block* xc = x + (size_t) c * (size_t) nb;
+    float acc = 0.0f;
+    for (int b = lane; b < nb; b += WARP) {
+        const int4 w0 = __ldg(w + 2 * b), w1 = __ldg(w + 2 * b + 1);
+        const int* q = reinterpret_cast<const int*>(xc[b].qs);
+        int s = 0;
+        s = __dp4a(w0.x, q[0], s);
+        s = __dp4a(w0.y, q[1], s);
+        s = __dp4a(w0.z, q[2], s);
+        s = __dp4a(w0.w, q[3], s);
+        s = __dp4a(w1.x, q[4], s);
+        s = __dp4a(w1.y, q[5], s);
+        s = __dp4a(w1.z, q[6], s);
+        s = __dp4a(w1.w, q[7], s);
+        acc += __low2float(xc[b].ds) * (float) s;
+    }
+    acc = warp_sum(acc);
+    if (lane == 0) y[(size_t) c * (size_t) n_rows + (size_t) r] = acc * rs[id];
+}
+}  // namespace
+
+void i8row_mmvq_rows(const void* weights, int n_total, const int32_t* rows, const void* x_q8_1, float* y, int n_in,
+                     int n_rows, int ncols, void* stream) {
+    if (n_in <= 0 || n_in % 256 != 0 || n_total <= 0 || n_rows <= 0 || ncols < 1 || ncols > 65535 || !weights || !rows ||
+        !x_q8_1 || !y || ((uintptr_t) weights & 15) != 0) {
+        basalt::log::error("basalt", "i8row_mmvq_rows: unsupported shape (n_in %d, n_rows %d, ncols %d)", n_in, n_rows, ncols);
+        std::exit(1);
+    }
+    const auto* codes = static_cast<const int8_t*>(weights);
+    const auto* rs = reinterpret_cast<const float*>(codes + (size_t) n_total * (size_t) n_in);
+    i8row_rows_kernel<<<dim3((unsigned) ((n_rows + kI8Warps - 1) / kI8Warps), (unsigned) ncols), kI8Warps * WARP, 0,
+                        (cudaStream_t) stream>>>(codes, rs, rows, (const Q81Block*) x_q8_1, y, n_in, n_rows);
+    check("i8row_mmvq_rows");
+}
+
+namespace {
 __global__ void q80_to_q40_kernel(const uint8_t* __restrict__ src, uint8_t* __restrict__ dst, long long n_blocks) {
     const long long b = (long long) blockIdx.x * blockDim.x + threadIdx.x;
     if (b >= n_blocks) return;

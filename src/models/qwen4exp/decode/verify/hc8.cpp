@@ -187,7 +187,19 @@ bool hc_fp8_place(WeightTable& wt, int64_t lb, int64_t le, uint8_t* at, LoadPlan
 const uint8_t* hc_fp8_draft(const std::string& name, int rows, int cols, LoadPlan& reads) {
     const HcFp8Copy* c = hc_fp8_find(name, rows, cols);
     uint8_t* at = nullptr;
-    if (hc_bf16_copies()) return nullptr;   // the drafter is off on an older main card (phase 1)
+    if (hc_bf16_copies()) {   // an older main card: the draft layer's rows as BF16 matrices too, written now
+        std::string err;
+        if (c == nullptr || cudaMalloc((void**) &at, bf16_room(*c)) != cudaSuccess) {
+            cudaGetLastError();
+            return nullptr;
+        }
+        if (!bf16_read_into(*c, at, err)) {
+            basalt::log::error("basalt hc8", "%s", err.c_str());
+            cudaFree(at);
+            return nullptr;
+        }
+        return at;
+    }
     if (c == nullptr || cudaMalloc((void**) &at, fp8_room(*c)) != cudaSuccess) {
         cudaGetLastError();
         return nullptr;
