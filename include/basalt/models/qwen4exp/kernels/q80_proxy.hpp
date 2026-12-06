@@ -26,6 +26,13 @@ bool q80_proxy_top1(const void* proxy, const void* q80_rows, const void* x_q8_1,
 void q80_mmvq_rows(const void* weights, const int32_t* rows, const void* x_q8_1, float* y, int n_in, int n_out,
                    void* stream);
 
+/// The int8-row form (native_mmvq.hpp kNativeI8Row: int8 codes [n_total][n_in], then one FP32 scale a row): for each of
+/// `ncols` q8_1 columns, y[c * n_rows + r] = row rows[r] . column c, times the row's scale (dp4a, no tensor cores: an
+/// older main card's draft head subset, where w8a8_head_rows's sm_120a GEMM has no code). A negative entry reads row 0
+/// (its logit is masked afterwards). n_in a multiple of 256, the weights 16-byte aligned.
+void i8row_mmvq_rows(const void* weights, int n_total, const int32_t* rows, const void* x_q8_1, float* y, int n_in,
+                     int n_rows, int ncols, void* stream);
+
 /// Q8_0 blocks (34 bytes: fp16 scale, 32 codes) requantized to Q4_0 blocks (18 bytes), `n_blocks` of them in order:
 /// the draft layer's Q4 proposal head (NInfer's optimized proposal head) made from the main head's rows at load.
 void q80_to_q40(const void* q80, void* q40, int64_t n_blocks, void* stream);

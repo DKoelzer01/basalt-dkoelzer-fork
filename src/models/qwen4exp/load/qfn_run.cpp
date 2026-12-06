@@ -79,17 +79,25 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         if (o.drafter == "dflash2" && !block)
             return fatal_start_error(o.model + (srcs.dflash2.empty() ? " has no dflash2 section" : ": --drafter dflash2 runs without a layer split"));
         if (o.drafter == "mtp" && !has_mtp) return fatal_start_error(o.model + " has no MTP drafter");
-        // an older main card (a MAIN_OLDER build, older_main.hpp; or --exp older_paths=1), phase 1: no drafter (both
-        // drafters' heads and kernels are sm_120a), --serve only, every request read through decode windows (the
-        // prompt path's GEMMs are sm_120a too): --spec 0 and no --short-read limit
+        // an older main card (a MAIN_OLDER build, older_main.hpp; or --exp older_paths=1): --serve only, every request
+        // read through decode windows (the prompt path's GEMMs are sm_120a): no --short-read limit. The MTP drafter
+        // runs on the fallback kernels (BF16 hyper-connection rows, the int8 head rows on dp4a: hc8.cpp, mtp/forward.cpp);
+        // the block drafter (dflash2) does not. --exp older_mtp=0 turns the drafter off (phase 1: --spec 0).
         if (basalt::core::older_paths_dev(0)) {
-            if (!o.drafter.empty()) return fatal_start_error("--drafter " + o.drafter + ": an older main card runs no drafter in this build");
+            const bool mtp_on = has_mtp && basalt::core::exp_flag("older_mtp", 1) != 0.0;
+            if (o.drafter == "dflash2") return fatal_start_error("--drafter dflash2: an older main card runs the MTP drafter only in this build");
+            if (o.drafter == "mtp" && !mtp_on) return fatal_start_error("--drafter mtp: turned off by --exp older_mtp=0");
             if (!o.serve) return fatal_start_error(o.model + ": an older main card runs --serve only in this build (its prompts read through decode windows)");
-            if (o.spec_given && o.spec != 0)
-                basalt::log::warn("basalt generate", "--spec %d: an older main card decodes without speculation (--spec 0)", o.spec);
-            o.spec = 0;
             o.short_read = std::numeric_limits<int64_t>::max();
-            basalt::log::info("basalt generate", "older main card: no drafter, --spec 0, prompts through decode windows");
+            if (mtp_on) {
+                o.mtp = o.model;
+                basalt::log::info("basalt generate", "older main card: the MTP drafter, prompts through decode windows");
+            } else {
+                if (o.spec_given && o.spec != 0)
+                    basalt::log::warn("basalt generate", "--spec %d: an older main card without the MTP drafter decodes without speculation (--spec 0)", o.spec);
+                o.spec = 0;
+                basalt::log::info("basalt generate", "older main card: no drafter, --spec 0, prompts through decode windows");
+            }
         } else if (block) o.dflash2 = o.model;
         else if (has_mtp) o.mtp = o.model;
         // the expert profile: the one --expert-profile names, else the engine's for this model when it has one

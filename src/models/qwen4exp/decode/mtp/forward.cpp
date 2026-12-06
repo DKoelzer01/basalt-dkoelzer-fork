@@ -1,6 +1,8 @@
 #include "common.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
 #include "basalt/kernels/q80_screen.hpp"
+#include "basalt/models/qwen4exp/kernels/q80_proxy.hpp"
+#include "basalt/core/older_main.hpp"
 
 namespace basalt::core {
 
@@ -352,7 +354,14 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
             q5k_head_top1(sub ? dhead_ : head_->weights(), xq_, head_logits_, (int) N, (int) nv, sub ? dvocab_ : nullptr,
                           out_ids_, probs_, top_scratch_, cs))
             return true;
-        if (head_->i8() != nullptr) {   // the int8 rows (W8A8, the activations rounded once): the subset's read in place
+        if (head_->i8() != nullptr && basalt::core::older_paths()) {
+            // an older main card (older_main.hpp): the int8 rows against the q8_1 rows above, not the sm_120a W8A8
+            // GEMM; the subset's rows in place through i8row_mmvq_rows
+            if (sub)
+                i8row_mmvq_rows(head_->i8(), (int) n_vocab_, dvocab_, xq_, head_logits_, (int) N, (int) nv, T, cs);
+            else
+                native_mmvq(kNativeI8Row, head_->i8(), xq_, head_logits_, (int) N, (int) n_vocab_, T, cs);
+        } else if (head_->i8() != nullptr) {   // the int8 rows (W8A8, the activations rounded once): the subset's read in place
             w8a8_quantize(sample_, xq_, (int) N, T, cs);
             if (sub)
                 w8a8_head_rows(head_->i8(), (int) N, (int) n_vocab_, dvocab_, (int) nv, xq_, T, head_logits_, cs);
