@@ -1,4 +1,5 @@
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/diag.hpp"
 #include "state.hpp"
 #include "layout.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
@@ -69,7 +70,11 @@ static int64_t peer_tokens(int64_t chunk, int dev) {
     int major = 0;
     const bool no_fp4 = fp4_pack() && cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
                         major < 10;
-    return std::min<int64_t>({chunk, no_fp4 ? kPeerNoFp4Rows : kPeerSlowRows, stream_all_min() - 1});
+    // --exp peer_rows=N (256..2559): the peer's cap by hand.  kPeerNoFp4Rows was measured with both cards on fast links;
+    // where the main card's link is the narrow one, every expert the peer does not compute crosses that link instead.
+    const int64_t want = (int64_t) core::exp_flag("peer_rows", 0);
+    const int64_t cap = want >= 256 ? std::min<int64_t>(want, kPeerSlowRows) : (no_fp4 ? kPeerNoFp4Rows : kPeerSlowRows);
+    return std::min<int64_t>({chunk, cap, stream_all_min() - 1});
 }
 
 uint64_t Prefill::peer_bytes(int64_t chunk, int peer_dev) {

@@ -1,8 +1,11 @@
 // src/models/qwen4exp/serve/qfn_read.cpp - how Flash-Next lends the prompt path its buffers: slots of the expert cache, or
 // memory of its own, and gives them back.
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/diag.hpp"
+#include "basalt/log.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_read.hpp"
+#include <chrono>
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -316,7 +319,12 @@ bool QfnRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>& p
     basalt::prefill::Prefill& head = rt_.multi_gpu ? rt_.stages.back()->sp : rt_.sp;
     head.on_chunk = on_chunk;
     const SplitPlan split = split_plan(a0, b0, rt_.read_no_split_ ? "the read has pictures or the slot's own position table" : nullptr);
+    // --exp read_timing=1: where a batched read's time goes (the loan, the chunks, the experts that crossed the bus)
+    const bool timing = basalt::core::exp_flag("read_timing", 0) != 0;
+    const auto t_lend = std::chrono::steady_clock::now();
+    const long long st0 = (long long) rt_.sp.stats().experts_streamed, cp0 = (long long) rt_.sp.stats().experts_cpu;
     bool ok = lend(b0 - a0, e, split.chunk, split.head);
+    const auto t_run = std::chrono::steady_clock::now();
     bool ran = true;
     if (ok) {
         if (split.chunk > 0) ok = read_split(a0, b0, split, ran, e);
@@ -328,6 +336,14 @@ bool QfnRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>& p
         }
     }
     head.on_chunk = nullptr;
+    if (timing) {
+        const auto t_end = std::chrono::steady_clock::now();
+        basalt::log::info("basalt serve", "read timing: %lld tokens (split chunk %lld), lend %.0f ms, chunks %.0f ms, experts streamed %lld -> %lld, "
+                                          "on the CPU pool %lld -> %lld",
+                          (long long) (b0 - a0), (long long) split.chunk, std::chrono::duration<double, std::milli>(t_run - t_lend).count(),
+                          std::chrono::duration<double, std::milli>(t_end - t_run).count(), st0,
+                          (long long) rt_.sp.stats().experts_streamed, cp0, (long long) rt_.sp.stats().experts_cpu);
+    }
     return ok;
 }
 
@@ -347,7 +363,13 @@ void QfnEngine::release_kept_own() {
 }
 
 bool QfnRead::finish(std::string& e) {
+    const auto t_refill = std::chrono::steady_clock::now();
     if (!refill(e)) return false;
+    if (basalt::core::exp_flag("read_timing", 0) != 0) {
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_refill).count();
+        // (finish also runs with no loan out: those calls stay silent)
+        if (ms >= 1.0) basalt::log::info("basalt serve", "read timing: the loan's refill took %.0f ms", ms);
+    }
     // a read's own memory goes back: the elastic KV prices its ceiling on the free VRAM, so between requests it must not hold any
     if (!rt_.keep_own_)
         for (PfPart& p : rt_.pf_parts) free_own(p);

@@ -3,6 +3,8 @@
 #pragma once
 
 #include "qfn_engine.hpp"
+#include "basalt/core/diag.hpp"
+#include <limits>
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -15,7 +17,11 @@ public:
     basalt::model::Result prefill_chunk(const basalt::model::PrefillRequest& r) override;
     void end_prompt() override;
     void admissions_follow(bool more) override { e_.keep_own_ = more; }
-    int prefill_window_rows() const override { return 0; }
+    // --exp read_window_rows=N (upstream draft PR 1514 hard-codes 8192): while other slots decode, a prompt read is cut on
+    // a grid of N rows (absolute positions) and the ready slots' windows run between its chunks; 0 (default) reads alone
+    int prefill_window_rows() const override { return (int) basalt::core::exp_flag("read_window_rows", 0); }
+    // never beside the windows (on a worker thread): the prompt path lends the cache's tail and the CPU pool the windows use
+    int prefill_beside_rows() const override { return std::numeric_limits<int>::max(); }
     basalt::model::Result prepare() override { return {}; }
     int batch_rows() const override;
     int round_rows(int slots) const override;
