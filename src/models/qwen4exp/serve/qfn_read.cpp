@@ -114,8 +114,10 @@ bool QfnRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head) 
     // whether the slots decode while this part is read: it decides the layout, and read_part() reads the part alone
     // when it is false.  On a layer split the read is always exclusive so the windows wait and the loan sizes as on
     // an idle engine.
-    beside_ = false;   // a read owns the card: the slots wait for it (the shared engine reads one prompt at a time)
-    if (rt_.pf_parts.empty()) return true;                     // its own buffers: nothing to lend
+    // a read owns the card: the slots wait for it (the shared engine reads one prompt at a time) - unless it is read beside
+    // their windows (--exp concurrent_read=1, QfnEngine::slot_read_beside), which this loan may still refuse below
+    beside_ = concurrent_ && rt_.stages.empty();
+    if (rt_.pf_parts.empty()) return true;                    // its own buffers: nothing to lend
     // the ring depth this read's layout uses; every size computed below (and the layout) follows it, and
     // the full depth is restored on the way out for the sizing done elsewhere
     basalt::prefill::Prefill::set_ring_depth(beside_ ? rt_.kRingDecoding : kFullRing);
@@ -137,7 +139,7 @@ bool QfnRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head) 
     // sharing the card for: the part reads alone, below.
     int64_t loan_lim = std::numeric_limits<int64_t>::max();
     if (beside_) {
-        loan_lim = rt_.kLendCapDecoding;
+        loan_lim = QfnEngine::concurrent_read_flags().loan_slots;   // kLendCapDecoding unless concurrent_read_slots=N
         // the RAM-backed slots are the cache's last ones: those still live after the KV took its share
         if (rt_.src.complement_ready())
             loan_lim = std::min<int64_t>(loan_lim, std::max<int64_t>(0, rt_.src.resident_lent_slots() -

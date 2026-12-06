@@ -39,7 +39,13 @@ private:
     const int64_t* ids;
     int64_t last;
     std::function<void(int64_t)> progress_;
-    bool ov_copied = false;
+    // the lent slots already hold their experts again (a read beside the windows refilled them on its worker): only their
+    // table entries go back.  The engine's flag, so it reaches the read_finish that follows; never set with concurrent
+    // reads off.
+    bool& ov_copied = rt_.ov_copied_;
+    // this part is read on the serving loop's worker beside other slots' windows (QfnEngine::slot_read_beside): lend()
+    // sizes the loan for that (beside_), within the limits of a read beside decoding slots
+    bool concurrent_ = false;
     bool beside_ = false;
     int64_t resumed_chunk = 0;
 };

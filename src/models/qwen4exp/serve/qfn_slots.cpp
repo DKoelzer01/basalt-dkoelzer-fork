@@ -87,10 +87,12 @@ Result QfnEngine::slot_kv_back(int b, int64_t positions) {
     if (need <= basalt::core::session_kv_cells(u)) return {};
     const bool fresh = !u.kv_extra.empty() && basalt::core::session_kv_cells(u) == 0;   // a slot's state backed from nothing
     std::string ke;
-    if (kv_fit(u, slot_cells(u, positions), ke, true, need)) {
+    // while a prompt is read beside the windows (ov_active) the cells come from free VRAM only: the cache's tail is lent
+    if (kv_fit(u, slot_cells(u, positions), ke, !ov_active, need)) {
         if (fresh) basalt::core::slot_state_remap(u);
         return {};
     }
+    if (ov_active) return {Status::Refused, ke.empty() ? "the expert cache's tail is lent to a prompt read" : ke};   // it sits out the read
     return {kv_short ? Status::Refused : Status::Error, ke};
 }
 
@@ -107,6 +109,7 @@ void QfnEngine::slot_kv_trim(int b, int64_t positions) {
 
 // the cache maps its tail again where the cells left room
 void QfnEngine::room_take() {
+    if (ov_active) return;   // a read beside the windows has the cache's tail lent: the regrow waits (regrow_due_ stays)
     std::string e;
     if (regrow_due_ && !cache_regrow(e)) basalt::log::warn("basalt serve", "%s", e.c_str());
     regrow_due_ = false;
@@ -288,48 +291,12 @@ void QfnEngine::slot_set_history(int b, const int32_t* tokens, int64_t n) {
 // Positions [r.pos, r.pos + r.n_tokens) of the slot's prompt.  `r.tokens - r.pos` is the prompt from its first token (the
 // engine reads parts of one vector).  0: read; else an error in `e` (or a stop the caller found).
 int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std::string& e, QfnSession* self) {
-    solo_leave(e);
-    if (const cudaError_t pending = cudaGetLastError(); pending != cudaSuccess)
-        basalt::log::warn("basalt serve", "a CUDA error was pending before slot %d's read: %s", b, cudaGetErrorString(pending));
+    bool own_table = false;
+    if (!slot_read_begin(b, r, e, own_table)) return 1;
     basalt::core::SessionState& slot = slot_state(b);
     basalt::core::SessionState& view = rviews[(size_t) b];
-    (void) cudaGetLastError();   // a non-sticky error an earlier call left (the encoder's) is its own, not this read's
-    const int32_t* ids32 = r.tokens - r.pos;
     const int64_t last = r.pos + r.total_tokens;   // the prompt's last token: its first window feeds it
-    apply_pending(true);
-    if (!xq_drain()) { e = "an adaptive refill failed"; return 1; }
-    if (!mrope_host.empty()) {   // a read from an earlier position drops the pictures at or past it
-        std::vector<VisImg> imgs = vis_slot[(size_t) b].imgs;
-        const size_t had = imgs.size();
-        imgs.erase(std::remove_if(imgs.begin(), imgs.end(), [&](const VisImg& im) { return im.start >= r.pos && !(embedding_read_ && im.start == r.pos); }), imgs.end());
-        if (imgs.size() != had && !vis_set(b, std::move(imgs), vis_slot[(size_t) b].range != 0, e)) return 1;
-    }
-    const bool own_table = vis_rope_offset(b) != 0;
-    if (mtp_on) mtp.set_rope_offset(mtp.main_store(), vis_rope_offset(b));   // the read's draft rows: the main sequence
-    read_no_split_ = own_table || sp.embd_rows != nullptr;
-    make_view(view, b);
-    sp.set_session(view);   // (it waits for the last read's warm-up of the PLE rows: the tokens below may go)
-    // a layer split's later stages read into the slot's own state on their cards too, not their solo session
-    for (size_t k = 0; k < stages.size(); ++k) {
-        make_view(sviews[k][(size_t) b], b, k + 1);
-        stages[k]->sp.set_session(sviews[k][(size_t) b]);
-    }
-    read_ids_.resize((size_t) last + 1);
-    for (size_t i = 0; i < read_ids_.size(); ++i) read_ids_[i] = ids32[i];
     const int64_t* ids = read_ids_.data();
-    if (mtp_on) {
-        mtp.set_ple_session(&view);
-        if (batch_spec && !mtp.use_store(b, e)) return 1;
-        if (!reading_.count(b)) {   // the request's first part: the drafter's row subset learns the prompt
-            mtp.set_prompt_len(last + 1);
-            mtp.begin_request(ids, last + 1);
-        }
-    }
-    if (df_on && !reading_.count(b)) dflash2.note_prompt(ids32, last + 1);   // its words the draft list lacks
-    df_read_sess = b;
-    reading_.insert(b);
-    sp.should_stop = [&] { return r.stop && r.stop(); };
-    sp.set_ple_warm(ids, r.pos, r.pos + r.n_tokens, last);
     struct Others {
         bool& f;
         ~Others() { f = false; }
@@ -359,6 +326,181 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
     }, read_window, read_prompt);
     sp.should_stop = nullptr;
     read_no_split_ = false;
+    return ok ? 0 : 1;
+}
+
+// What a slot's read sets up before the prompt path runs (slot_read, slot_read_beside): the adaptive tier's copies land,
+// the slot's pictures past the read go, the prompt path's views and the drafters take the prompt.  `own_table`: the slot
+// reads through a position table of its own (pictures).  False: failed, `e` says why.
+bool QfnEngine::slot_read_begin(int b, const basalt::model::PrefillRequest& r, std::string& e, bool& own_table) {
+    solo_leave(e);
+    if (const cudaError_t pending = cudaGetLastError(); pending != cudaSuccess)
+        basalt::log::warn("basalt serve", "a CUDA error was pending before slot %d's read: %s", b, cudaGetErrorString(pending));
+    basalt::core::SessionState& view = rviews[(size_t) b];
+    (void) cudaGetLastError();   // a non-sticky error an earlier call left (the encoder's) is its own, not this read's
+    const int32_t* ids32 = r.tokens - r.pos;
+    const int64_t last = r.pos + r.total_tokens;   // the prompt's last token: its first window feeds it
+    apply_pending(true);
+    if (!xq_drain()) { e = "an adaptive refill failed"; return false; }
+    if (!mrope_host.empty()) {   // a read from an earlier position drops the pictures at or past it
+        std::vector<VisImg> imgs = vis_slot[(size_t) b].imgs;
+        const size_t had = imgs.size();
+        imgs.erase(std::remove_if(imgs.begin(), imgs.end(), [&](const VisImg& im) { return im.start >= r.pos && !(embedding_read_ && im.start == r.pos); }), imgs.end());
+        if (imgs.size() != had && !vis_set(b, std::move(imgs), vis_slot[(size_t) b].range != 0, e)) return false;
+    }
+    own_table = vis_rope_offset(b) != 0;
+    if (mtp_on) mtp.set_rope_offset(mtp.main_store(), vis_rope_offset(b));   // the read's draft rows: the main sequence
+    read_no_split_ = own_table || sp.embd_rows != nullptr;
+    make_view(view, b);
+    sp.set_session(view);   // (it waits for the last read's warm-up of the PLE rows: the tokens below may go)
+    // a layer split's later stages read into the slot's own state on their cards too, not their solo session
+    for (size_t k = 0; k < stages.size(); ++k) {
+        make_view(sviews[k][(size_t) b], b, k + 1);
+        stages[k]->sp.set_session(sviews[k][(size_t) b]);
+    }
+    read_ids_.resize((size_t) last + 1);
+    for (size_t i = 0; i < read_ids_.size(); ++i) read_ids_[i] = ids32[i];
+    const int64_t* ids = read_ids_.data();
+    if (mtp_on) {
+        mtp.set_ple_session(&view);
+        if (batch_spec && !mtp.use_store(b, e)) return false;
+        if (!reading_.count(b)) {   // the request's first part: the drafter's row subset learns the prompt
+            mtp.set_prompt_len(last + 1);
+            mtp.begin_request(ids, last + 1);
+        }
+    }
+    if (df_on && !reading_.count(b)) dflash2.note_prompt(ids32, last + 1);   // its words the draft list lacks
+    df_read_sess = b;
+    reading_.insert(b);
+    sp.should_stop = [&] { return r.stop && r.stop(); };
+    sp.set_ple_warm(ids, r.pos, r.pos + r.n_tokens, last);
+    return true;
+}
+
+// ---- a read beside the windows (--exp concurrent_read=1)
+
+// Positions [r.pos, r.pos + r.n_tokens) of slot b's prompt, read on the serving loop's worker thread (session_engine.cpp
+// read_beside) while the serving thread runs the other slots' windows.  Three steps:
+//  1. On the serving thread, between two rounds (model::beside_on_serving): what slot_read sets up, then the loan, sized for
+//     decoding slots (lend with concurrent_: at most concurrent_read_slots RAM-backed cache slots, hot routed experts moved
+//     below it, the shallow ring).  A part the beside path does not cover (pictures, a position table of its own, a part the
+//     slot's windows read) or a loan too small for a chunk worth sharing the card (kBesideChunkFloor) is read right there,
+//     alone, as with the flag off: the slots wait for it.
+//  2. On the worker: the prompt path's chunks on main_cs (the lowest priority; the windows' streams have the greatest),
+//     concurrent_read_layers layers launched per decode round (model::beside_take in on_layer, the serving loop's credit).
+//     Each chunk's drafter and progress work goes back to the serving thread (on_chunk).  No CPU pool: the windows use it.
+//     After the last part (r.more false) the lent slots are refilled from RAM here, beside the windows, which still see
+//     them as not resident; their table entries come back at read_finish.
+//  3. On the serving thread: the slot's PLE token window, and the read's hooks taken down.
+// `ov_active` holds from the loan to read_finish.  0: read; else an error in `e`.
+int64_t QfnEngine::slot_read_beside(int b, const basalt::model::PrefillRequest& r, std::string& e, QfnSession* self) {
+    using basalt::model::beside_on_serving;
+    basalt::core::SessionState& slot = slot_state(b);
+    basalt::core::SessionState& view = rviews[(size_t) b];
+    const int64_t last = r.pos + r.total_tokens;
+    const int64_t a0 = r.pos, b0 = r.pos + r.n_tokens;
+    int64_t alone_rc = -1;   // step 1 read the part alone: its result (0 read, 1 failed)
+    bool ok = true;
+    int dev = 0;
+    QfnRead rd(*this, &view, nullptr, last);
+    rd.concurrent_ = true;
+    basalt::prefill::Prefill& head = sp;
+    // step 1
+    beside_on_serving([&] {
+        const bool covered = mrope_host.empty() && sp.embd_rows == nullptr && vis_rope_offset(b) == 0 &&
+                             !(self != nullptr && r.n_tokens <= o.short_read);
+        if (!covered) {   // the slot reads it as with the flag off, here: the windows wait
+            ++cr_alone_;
+            alone_rc = slot_read(b, r, e, self);
+            return;
+        }
+        bool own_table = false;
+        if (!slot_read_begin(b, r, e, own_table)) { alone_rc = 1; return; }
+        rd.ids = read_ids_.data();
+        read_others_ = r.others;
+        rd.progress_ = [&](int64_t done) { if (r.progress) r.progress((int) (done - r.pos)); };
+        if (!rd.lend(b0 - a0, e, 0, 0)) {
+            alone_rc = 1;
+        } else if (!rd.beside_) {   // the loan holds no chunk worth sharing the card: alone, the slots wait
+            ++cr_alone_;
+            basalt::log::info("basalt batch", "concurrent read: a part of %lld tokens reads alone (the loan beside decoding "
+                              "slots holds no %lld-token chunk)", (long long) (b0 - a0), (long long) kBesideChunkFloor);
+            rd.progress_ = nullptr;
+            rd.concurrent_ = false;   // (read() lends again: as an idle engine's read, the full ring)
+            alone_rc = rd.read(a0, b0, [&](int64_t done) { if (r.progress) r.progress((int) (done - r.pos)); }, e) ? 0 : 1;
+        } else {
+            ov_active = true;
+            ++cr_reads_;
+            (void) cudaGetDevice(&dev);
+            // each chunk's drafter K/V, block-drafter context and progress: on this thread, between two rounds
+            head.on_chunk = [this, &rd](const float*, int64_t T, int64_t p0, std::string& ce) -> bool {
+                bool cok = false;
+                beside_on_serving([&] {
+                    if (df_on) {   // the block drafter's context: the chunk's last rows, the ones its window can still reach
+                        const int64_t nt = sp.dflash2_tap_rows(T);
+                        if (!dflash2.commit(1, df_read_sess, 0, (int) nt, p0 + T - nt, nullptr, ce)) return;
+                    }
+                    if (rd.progress_) rd.progress_(p0 + T);
+                    cok = true;
+                });
+                basalt::core::progress_at("reading the prompt (batched, beside the windows), done up to token", p0 + T);
+                basalt::core::progress_beat();
+                return cok && ce.empty();
+            };
+            // the step budget: concurrent_read_layers layers a round (the cost of one is a share of model::kStepTokens)
+            const int64_t cost = std::max<int64_t>(1, basalt::model::kStepTokens / concurrent_read_flags().layers);
+            head.on_layer = [cost](int64_t, int64_t, int64_t, int64_t) { basalt::model::beside_take(cost); };
+        }
+        if (alone_rc >= 0) {   // (the alone read advanced the view's PLE token window: it is the slot's)
+            slot.ple_prev[0] = view.ple_prev[0];
+            slot.ple_prev[1] = view.ple_prev[1];
+            slot.ple_token = view.ple_token;
+            sp.should_stop = nullptr;
+            read_no_split_ = false;
+            read_others_ = false;
+        }
+    });
+    if (alone_rc >= 0) return alone_rc;
+    // step 2
+    const Clock::time_point t0 = Clock::now();
+    {
+        const basalt::core::OnDevice on(dev);
+        ok = sp.run(rd.ids + a0, b0 - a0, a0, e);
+        if (ok && !r.more) {   // the lent slots get their experts back here, beside the windows; the table at read_finish
+            bool copied = false;
+            for (PfPart& p : pf_parts) {
+                if (p.lent.empty()) continue;
+                if (!rd.refill_issue(p, e, false) || !p.cache->sync_queued(e)) {
+                    e = "returning the lent slots their experts failed: " + e;
+                    ok = false;
+                    break;
+                }
+                copied = true;
+            }
+            if (ok && copied) ov_copied_ = true;
+        }
+    }
+    // step 3
+    beside_on_serving([&] {
+        head.on_chunk = nullptr;
+        head.on_layer = nullptr;
+        slot.ple_prev[0] = view.ple_prev[0];
+        slot.ple_prev[1] = view.ple_prev[1];
+        slot.ple_token = view.ple_token;
+        sp.should_stop = nullptr;
+        read_no_split_ = false;
+        read_others_ = false;
+        if (!ok) {   // the loan goes back now, not at a read_finish a failed request may never reach
+            std::string fe;
+            QfnRead back(*this, nullptr, nullptr, 0);
+            ov_active = false;
+            if (!back.finish(fe)) basalt::log::warn("basalt serve", "concurrent read: the prompt path's buffers: %s", fe.c_str());
+        }
+        basalt::log::info("basalt batch", "concurrent read: slot %d read %lld tokens beside the windows in %.0f ms%s (%lld "
+                          "beside, %lld alone so far)", b, (long long) (b0 - a0),
+                          std::chrono::duration<double, std::milli>(Clock::now() - t0).count(), ok ? "" : ", failed",
+                          (long long) cr_reads_, (long long) cr_alone_);
+    });
     return ok ? 0 : 1;
 }
 
@@ -410,6 +552,7 @@ bool QfnEngine::read_finish(int b, std::string& e) {
     reading_.erase(b);
     sp.set_ple_warm(nullptr, 0, 0, 0);
     QfnRead rd(*this, nullptr, nullptr, 0);
+    ov_active = false;   // (a read beside the windows: its loan goes back now; the lent slots' experts may already be in)
     const bool ok = rd.finish(e);
     sp.set_session(ss);
     for (auto& st : stages) st->sp.set_session(st->ss);

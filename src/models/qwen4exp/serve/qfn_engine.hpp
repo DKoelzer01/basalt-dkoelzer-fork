@@ -16,6 +16,7 @@
 #include "basalt/program/grammar/guard.hpp"
 #include "basalt/core/device.hpp"
 #include "basalt/core/diag.hpp"
+#include "basalt/model/beside.hpp"
 #include "basalt/core/draft_cum.hpp"
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
@@ -431,6 +432,44 @@ private:
     bool ov_active{};
     std::function<bool ()> ov_post{};   // what the overlapped read's thread does right after its last chunk
 
+    // ---- concurrent prompt reads (--exp concurrent_read=1, off by default; qfn_slots.cpp slot_read_beside).  While other
+    // slots decode, a read of at least concurrent_read_min tokens runs on the serving loop's worker thread (read_beside)
+    // beside their windows: the prompt path on main_cs (the lowest priority), the windows on the verifier's streams (the
+    // greatest).  What touches state the windows share (the residency table, the loan, the drafter, the tiers) runs on the
+    // serving thread between two rounds (model::beside_on_serving); the worker only runs the prompt path's chunks and
+    // refills the lent slots after the last one.  `ov_active`: from the loan to read_finish - the adaptive tier, the cache's
+    // regrow and the elastic KV's shrink wait, and a slot that needs cells beyond the free VRAM sits out the rounds.
+    struct ConcurrentRead {
+        bool on = false;
+        int64_t min_tokens = 2048;   ///< concurrent_read_min: a shorter read runs alone (the slots wait for it)
+        int64_t layers = 2;          ///< concurrent_read_layers: the chunk's layers launched per decode round (>= 1)
+        int64_t loan_slots = kLendCapDecoding;   ///< concurrent_read_slots: the most cache slots the read lends
+    };
+    static const ConcurrentRead& concurrent_read_flags() {
+        static const ConcurrentRead c = [] {
+            ConcurrentRead r;
+            r.on = basalt::core::exp_flag("concurrent_read", 0) == 1;
+            r.min_tokens = std::max<int64_t>(256, (int64_t) basalt::core::exp_flag("concurrent_read_min", (double) r.min_tokens));
+            r.layers = std::max<int64_t>(1, (int64_t) basalt::core::exp_flag("concurrent_read_layers", (double) r.layers));
+            r.loan_slots = std::max<int64_t>(0, (int64_t) basalt::core::exp_flag("concurrent_read_slots", (double) r.loan_slots));
+            return r;
+        }();
+        return c;
+    }
+    /// Whether this start reads prompts beside the windows: the flag, one prompt path on the main card (no layer split),
+    /// batch windows (no turns), the block drafter or none (the MTP drafter's prompt K/V stays on the exclusive read).
+    bool concurrent_reads() const {
+        return concurrent_read_flags().on && o.batch > 0 && !solo() && !turns && stages.empty() && !multi_gpu && !mtp_on &&
+               pf_parts.size() <= 1;
+    }
+    /// The fewest tokens of a read beside the windows: never one the slot's own windows would read (--short-read).
+    int concurrent_beside_rows() const {
+        return (int) std::min<int64_t>(1 << 29, std::max<int64_t>(concurrent_read_flags().min_tokens, o.short_read + 1));
+    }
+    int64_t slot_read_beside(int b, const basalt::model::PrefillRequest& r, std::string& e, QfnSession* self);
+    bool ov_copied_ = false;   ///< the worker refilled the lent slots (their table entries come back at read_finish)
+    int64_t cr_reads_ = 0, cr_alone_ = 0;   ///< reads that ran beside the windows, and those that fell back to alone
+
     int64_t part_slots(const PfPart& p, int64_t c);
     uint64_t part_bytes(const PfPart& p, int32_t first);
     int init_prompt_paths();
@@ -545,6 +584,7 @@ private:
     void slot_set_history(int b, const int32_t* tokens, int64_t n);
     /// `self`: the slot's session (a short part is read through its windows: solo when the slot runs alone, else a one-segment batch window); null: the prompt path only
     int64_t slot_read(int b, const basalt::model::PrefillRequest& r, std::string& e, QfnSession* self = nullptr);
+    bool slot_read_begin(int b, const basalt::model::PrefillRequest& r, std::string& e, bool& own_table);
     bool read_finish(int b, std::string& e);
     bool read_windows_ok(int64_t a, int64_t b) const;
     bool read_windows(QfnSession& self, const int64_t* ids, int64_t a, int64_t b, const basalt::model::PrefillRequest& r, std::string& e);

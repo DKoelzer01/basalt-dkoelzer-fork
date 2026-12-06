@@ -387,6 +387,18 @@ Result QfnSession::set_history(const int32_t* tokens, int64_t n) {
 // lent from the expert cache for the part and stay lent until end_prompt, while the read goes on in more parts.
 Result QfnSession::prefill_chunk(const basalt::model::PrefillRequest& r) {
     std::string err;
+    if (r.beside && e_.concurrent_reads()) {   // --exp concurrent_read=1: on the serving loop's worker, beside the windows
+        bool zeroed = true;
+        basalt::model::beside_on_serving([&] {   // the slot's state and the routing count: between two rounds
+            if (r.pos == 0 && !e_.zero_slot(b_, err)) { zeroed = false; return; }
+            if (!reading_ && !e_.drive.d.usage.empty() && e_.stages.empty()) e_.sp.route_hist_reset();
+            reading_ = true;
+        });
+        if (!zeroed) return {Status::Error, err};
+        if (e_.slot_read_beside(b_, r, err, this) == 0) return {};
+        if (r.stop && r.stop()) return {};
+        return {Status::Error, err};
+    }
     if (r.pos == 0 && !e_.zero_slot(b_, err)) return {Status::Error, err};
     if (!reading_ && !e_.drive.d.usage.empty() && e_.stages.empty()) e_.sp.route_hist_reset();   // counts this prompt's routing for the usage seed
     reading_ = true;

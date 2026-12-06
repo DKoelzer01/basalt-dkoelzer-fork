@@ -114,6 +114,9 @@ bool QfnEngine::move_routed_below(int64_t first, const char* why, std::string& e
 }
 
 bool QfnEngine::kv_drain(std::string& e) {
+    // a prompt read beside the windows (--exp concurrent_read=1) has its loan out and its layout in the cache's tail: the
+    // cells wait for read_finish (no swap lands, no device sync stalls the windows behind the read)
+    if (ov_active) { e = "elastic KV: a prompt read beside the windows has its loan out"; return false; }
     if (!ver.wait_commit(e)) return false;
     apply_pending(true);
     if (!xq_drain()) { e = "elastic KV: an adaptive swap failed"; return false; }

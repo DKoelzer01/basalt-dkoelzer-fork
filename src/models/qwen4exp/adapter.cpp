@@ -5,6 +5,7 @@
 #include "models/qwen4exp/meta.hpp"
 
 #include "basalt/artifact/gguf_reader.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
@@ -43,8 +44,12 @@ public:
                              o.max_context > core::kElasticKvBaseBatch;
         return elastic ? kernels::kMaxBatchSlots : 1;
     }
-    // the prompt path lends the expert cache's tail and the CPU pool, which the windows use: a read owns the card
-    bool reads_beside(const program::CommonOptions&) const override { return false; }
+    // the prompt path lends the expert cache's tail and the CPU pool, which the windows use: a read owns the card, unless
+    // --exp concurrent_read=1 reads it beside them on a worker thread (serve/qfn_slots.cpp slot_read_beside): then every
+    // kernel loads at the start, as for any model that reads beside the windows
+    bool reads_beside(const program::CommonOptions&) const override {
+        return basalt::core::exp_flag("concurrent_read", 0) == 1;
+    }
 
     // peer: the main card, kDmMaxX peers with their own rings and one more; split: one stage per card (SplitDrive)
     program::GpuModes gpu_modes() const override { return {kernels::kDmMaxX + 2, engine_local::SplitDrive::kMax, 0, true}; }

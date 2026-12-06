@@ -52,9 +52,14 @@ bool QfnEngine::round_begin(int running, std::string& e) {
     }
     slots_running_ = running;
     kv_keep_routed = running > 1;   // a fit while slots decode keeps their routed experts
-    room_take();
-    apply_pending(o.reproducible);   // --reproducible: swaps in flight take their next phase at each round, not when their copies happen to be done
-    if (batch_adapt) {
+    // A prompt read beside these windows (--exp concurrent_read=1, ov_active) has slots lent from the cache's tail and its
+    // layout in them: the cache's regrow, the swaps in flight and the adaptive tier's next step (which could land an expert
+    // in a lent slot, or sync the card under the read) wait for read_finish.  Off: always run, as before.
+    if (!ov_active) {
+        room_take();
+        apply_pending(o.reproducible);   // --reproducible: swaps in flight take their next phase at each round, not when their copies happen to be done
+    }
+    if (batch_adapt && !ov_active) {
         const Clock::time_point ta = Clock::now();
         bool ok = true, acted = false;
         ++ba_win;
