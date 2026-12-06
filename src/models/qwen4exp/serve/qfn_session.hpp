@@ -4,6 +4,7 @@
 
 #include "qfn_engine.hpp"
 #include "basalt/core/diag.hpp"
+#include <algorithm>
 #include <limits>
 
 namespace basalt::models::qwen4exp::serve {
@@ -18,8 +19,16 @@ public:
     void end_prompt() override;
     void admissions_follow(bool more) override { e_.keep_own_ = more; }
     // --exp read_window_rows=N (upstream draft PR 1514 hard-codes 8192): while other slots decode, a prompt read is cut on
-    // a grid of N rows (absolute positions) and the ready slots' windows run between its chunks; 0 (default) reads alone
-    int prefill_window_rows() const override { return (int) basalt::core::exp_flag("read_window_rows", 0); }
+    // a grid of N rows (absolute positions) and the ready slots' windows run between its chunks (kReadWindowRows by
+    // default, at least 512; 0 reads alone, as before: the slots wait for the whole read)
+    static constexpr int kReadWindowRows = 4096;
+    int prefill_window_rows() const override {
+        const int n = (int) basalt::core::exp_flag("read_window_rows", kReadWindowRows);
+        return n <= 0 ? 0 : std::max(n, 512);
+    }
+    // a read while no other slot decodes is never cut (upstream PR 1514 cuts it on the same grid): its chunks, and so its
+    // K/V's rounding, stay those of the exclusive read, bit for bit
+    int prefill_alone_rows() const override { return 0; }
     // never beside the windows (on a worker thread): the prompt path lends the cache's tail and the CPU pool the windows use
     int prefill_beside_rows() const override { return std::numeric_limits<int>::max(); }
     basalt::model::Result prepare() override { return {}; }
