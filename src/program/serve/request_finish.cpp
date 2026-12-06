@@ -163,6 +163,12 @@ Flow Request::complete() {
             sl.sfx = std::move(sfx);
             sl.active = true;
             sl.pen_n = req_sp.penalty_last_n;
+            if (phase_on() && ppl == nullptr) {   // the phase the request's solo windows (or its prompt) left it in
+                sl.think_id = req_think_id;
+                sl.in_think = in_think;
+                sl.think_temp = req_think_temp;
+                sl.answer_temp = req_temperature;
+            }
             slot_init(sl);
             sl.x = x;
             sl.p = p;

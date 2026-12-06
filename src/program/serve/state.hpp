@@ -386,6 +386,11 @@ public:
         std::unique_ptr<basalt::spec::SuffixDrafter> sfx;
         int32_t sbuf[basalt::spec::DraftPolicy::kMaxT] = {};
         int pen_n = 0;                 ///< the request's penalty window (penalty_last_n; 0: no penalties)
+        // the request's phase temperature (Request::phase_on): think_id -1 is off; else the slot samples at think_temp
+        // while in_think, at answer_temp from the token after think_id on, and no window crosses the switch
+        int32_t think_id = -1;
+        bool in_think = false;
+        float think_temp = 0.0f, answer_temp = 0.0f;
         int64_t windows = 0;   ///< the request's windows in this slot, for BDONE
         int64_t drafts_accepted = 0, drafts_offered = 0;   ///< the request's draft tokens, for BDONE
         // the request's part before the slot, for the summary line its end prints (as a solo request's): the prompt clause,

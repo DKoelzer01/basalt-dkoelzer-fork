@@ -28,7 +28,7 @@ from serve.util.text import Detokenizer, StopMatcher, control_literals, stop_str
 from serve.engine.image_source import USAGE as IMAGE_USAGE, VIDEO as VIDEO_KIND, ImageRefused, ImageSources
 from serve.engine.vision import IMAGE_WAITING_BYTES, VIDEO_MAX_TOKENS, VIDEO_REQUEST_BYTES, Vision
 from serve.api.grammar import grammar_spec, unenforced
-from serve.config import more_samplers_on
+from serve.config import hoisted_phase_temps, more_samplers_on, phase_sampling
 from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, Channels as LogprobChannels, entry as logprob_entry
 from serve.config import GRAMMAR_DEFAULT
 from serve.monitor import Monitor
@@ -61,7 +61,8 @@ REASONING_CLOSE = "\n</think>\n\n"
 REASONING_WRAP_UP = "\n\nI have thought about this long enough; time to give my answer.\n</think>\n\n"
 # Automatic answer room: thinking leaves the answer max(512, cap // 4) tokens, at most half the cap; a cap below
 # ANSWER_ROOM_MIN_CAP is too small to split and is left as it is.
-GREEDY_DROPS = ("presence_penalty", "frequency_penalty", "repetition_penalty", "penalty_last_n")  # defaults a greedy request skips
+GREEDY_DROPS = ("presence_penalty", "frequency_penalty", "repetition_penalty", "penalty_last_n",
+                "think_temperature", "answer_temperature")  # defaults a greedy request skips
 ANSWER_ROOM_MIN_CAP = 32
 ANSWER_RESERVE_MIN = 512
 WRAP_SOFT_MAX = 32          # tokens a budget wrap that stops the engine softly may keep past the budget
@@ -352,6 +353,15 @@ class Service:
         if isinstance(temp, (int, float)) and not isinstance(temp, bool) and temp == 0:
             defaults = {k: v for k, v in defaults.items() if k not in GREEDY_DROPS}
         return {**defaults, **req_values}
+
+    def think_close_id(self):
+        """The one token that closes this model's thinking (its dialect's reasoning_close), for the phase temperature;
+        None for a reply of blocks or a close that is not a single token."""
+        if "_think_close" not in self.__dict__:
+            close = (self.dialect.reasoning_close or "").strip()
+            ids = self.tok.encode(close, parse_special=True) if close and not self.dialect.thinks_in_blocks else []
+            self._think_close = ids[0] if len(ids) == 1 else None
+        return self._think_close
 
     def answer_reserve(self, max_new: int) -> int:
         """The tokens of a thinking reply's cap `max_new` kept for its answer (0: none)."""
@@ -1668,7 +1678,9 @@ class Service:
         budget_asked = budget           # the request's own budget, before the answer room
         budget_req = sampling
         budget_ready = False
-        sampling = self.with_defaults(sampling)
+        sampling = self.with_defaults(hoisted_phase_temps(sampling))
+        # the phase temperature: a thinking reply's own temperature until its close token, the answer's after it
+        sampling = phase_sampling(sampling, bool(thinking), self.think_close_id() if thinking else None)
         parser = self.dialect.parser(thinking, tools, stream_tools=stream_tools)
         detok, n, finish = Detokenizer(self.tok, self.marks), 0, "length"
         lp_channels = LogprobChannels(thinking) if (sampling or {}).get(LOGPROBS_KEY) is not None else None

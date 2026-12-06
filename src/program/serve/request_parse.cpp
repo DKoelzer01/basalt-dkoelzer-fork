@@ -59,6 +59,11 @@ Flow Request::parse() {
     req_score_top = 20;
     req_logprobs = -1;   // logprobs=K (0..20): each sent pick's log probability and the row's K likeliest tokens
     req_clip = 0;   // clip=1 (GENT): max_new is a cap, cut to the room the context leaves after the prompt
+    // think_temp=F think_id=N: the phase temperature (request.hpp) - F while the reply thinks, `temperature` after the
+    // thinking's close N.  Off when absent.
+    req_think_temp = 0.0f;
+    req_think_id = -1;
+    in_think = false;
     if (endp != nullptr) {   // GENI takes the same keys (image requests were always greedy); its
                              // embedding file path is the first token without an =
         for (;;) {
@@ -77,6 +82,8 @@ Flow Request::parse() {
             else if (key == "gprompt") req_gprompt = std::atoll(tok.c_str() + eq + 1);
             else if (key == "cvec") req_cvec = std::atoi(tok.c_str() + eq + 1);
             else if (key == "temperature") req_temperature = fv;
+            else if (key == "think_temp") req_think_temp = fv;
+            else if (key == "think_id") req_think_id = (int32_t) std::atoi(tok.c_str() + eq + 1);
             else if (key == "top_p") req_top_p = fv;
             else if (key == "top_k") req_top_k = std::atoi(tok.c_str() + eq + 1);
             else if (key == "min_p") req_min_p = fv;
@@ -148,6 +155,12 @@ Flow Request::parse() {
     }
     else if (!(req_relax >= 0.0f && req_relax <= 1.0f)) bad = "relax: 0..1";
     else if (req_logprobs < -1 || req_logprobs > kMaxTopLogprobs) bad = "logprobs: 0 to 20 alternatives";
+    // the phase temperature: both phases sampled (a greedy phase beside a sampled one would change the windows' greedy
+    // paths mid-reply), and the close a token of this vocabulary
+    if (bad == nullptr && (req_think_temp != 0.0f || req_think_id != -1) &&
+        (!std::isfinite(req_think_temp) || req_think_temp <= 0.0f || req_temperature <= 0.0f || req_think_id < 0 ||
+         (int64_t) req_think_id >= runtime_.n_vocab))
+        bad = "think_temp, think_id: a thinking temperature > 0 and the thinking's close token, beside a temperature > 0";
     if (bad != nullptr) {
         std::printf("ERR sampling %s\n", bad);
         return Flow::next;

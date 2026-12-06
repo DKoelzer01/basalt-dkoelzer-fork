@@ -48,6 +48,22 @@ protected:
     /// The tokens of the reply that come before this run (past reply=N): a seeded draw counts on from them, so a reply
     /// that continues in a new run (a batch slot, the solo path again) draws what it would have drawn without the move.
     int64_t reply_drawn() const { return req_reply > 0 && req_reply < n ? n - req_reply : 0; }
+    // The phase temperature (think_temp=F think_id=N): the reply samples at req_think_temp while it is inside its
+    // thinking (`in_think`), and at req_temperature from the token after think_id (the thinking's close) on.  Off
+    // (req_think_temp 0, think_id -1) the request samples as before.  Both temperatures are > 0 (request_parse), so the
+    // greedy-or-sampled choices the windows make do not change at the switch; a window never crosses it
+    // (phase_window): every row of a window has the same phase.
+    float req_think_temp{};
+    int32_t req_think_id{-1};
+    bool in_think{};
+    bool phase_on() const { return req_think_id >= 0 && req_think_temp > 0.0f; }
+    /// The thinking's close was the pick just sent: the windows after it sample at the answer's temperature.
+    void phase_note(int32_t tok) {
+        if (in_think && tok == req_think_id) {
+            in_think = false;
+            req_sp.temperature = req_temperature;
+        }
+    }
     std::string req_grammar_text{};   // grammar=<compact ASCII JSON, spaces as \u0020>: the request's grammar (--grammar on)
     int req_cvec{};
     float req_relax{};

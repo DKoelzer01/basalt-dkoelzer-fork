@@ -61,7 +61,7 @@ from serve.engine.console import LINES as CONSOLE_LINES, ConsoleLines
 from serve.engine.flags import flag_value
 from serve.engine.errors import EngineDied, EngineError, EngineSilent, EngineStartError, EngineStuck, WakeBlocked, split_err
 from serve.engine.slots import AdmissionQueue
-from serve.prompt import REPLY_KEY, PromptText, room_error
+from serve.prompt import PHASE_KEY, REPLY_KEY, PromptText, room_error
 from serve.util import vram
 from serve.util.console import tagged
 from serve.util.loglevel import STAMP_FORMAT, unstamp
@@ -973,6 +973,11 @@ class ProcessEngine:
         t = sampling.get("temperature")
         if _number(t) and float(t) > 0.0:
             keys += f" temperature={float(t)!r}"
+            # the phase temperature (Service.run, config.phase_sampling): the thinking's own, until the close token
+            ph = sampling.get(PHASE_KEY)
+            if isinstance(ph, (tuple, list)) and len(ph) == 2 and _number(ph[0]) and float(ph[0]) > 0.0 \
+                    and _number(ph[1]) and int(ph[1]) >= 0:
+                keys += f" think_temp={float(ph[0])!r} think_id={int(ph[1])}"
         tp = sampling.get("top_p")
         if _number(tp):
             keys += f" top_p={float(tp)!r}"

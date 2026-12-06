@@ -36,6 +36,22 @@ Flow Request::read_prompt() {
     req_sp.smooth_factor = req_smooth_factor;
     req_sp.smooth_curve = req_smooth_curve;
     req_sp.counter = 0;
+    // the phase temperature: the reply starts inside its thinking unless the thinking's close is already in the reply so
+    // far (past the last turn's start, reply=N or gprompt=N: a pass after a thinking budget closed it answers)
+    in_think = false;
+    if (phase_on() && ppl == nullptr) {
+        int64_t lo = req_reply > 0 && req_reply < n ? req_reply : n;
+        if (req_gprompt > 0 && req_gprompt < lo) lo = req_gprompt;
+        if (runtime_.o.turn_token >= 0)
+            for (int64_t i = n - 1; i >= 0; --i)
+                if (ids[(size_t) i] == runtime_.o.turn_token) {
+                    lo = std::min<int64_t>(lo, i + 1);
+                    break;
+                }
+        in_think = true;
+        for (int64_t i = lo; i < n && in_think; ++i) in_think = ids[(size_t) i] != req_think_id;
+        if (in_think) req_sp.temperature = req_think_temp;
+    }
     if (const Flow flow = set_sampling(); flow != Flow::proceed) return flow;
     cancelled = false;
     // The prompt is read in two parts when it has a turn boundary past `resume` (turn_boundary): up to the conversation
