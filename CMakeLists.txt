@@ -28,6 +28,26 @@ option(WERROR "Treat compiler warnings as errors" OFF)
 # Optional peer architectures: building the peer-tier kernels for sm_89 (Ada) in addition to sm_120
 # allows a non-Blackwell card to serve as the expert tier, but adds build time.
 option(PEER_ADA "Compile peer kernels for sm_89 (Ada) in addition to sm_120" OFF)
+# Older main cards: MAIN_OLDER is a list of older compute capabilities (86, 89, 75) whose code every main-kernel target
+# also carries, beside the sm_120 code (unchanged). The sm_120a libraries (FP4/FP8 block-scaled MMA, TMA GEMMs) stay
+# Blackwell-only; on an older main card the host gates (core/older_main.hpp) route around them. Empty: off.
+set(MAIN_OLDER "" CACHE STRING "Older main-card capabilities to compile the main kernels for too (e.g. 86;89;75)")
+foreach(_cc IN LISTS MAIN_OLDER)
+  if(NOT _cc MATCHES "^(75|86|89)$")
+    message(FATAL_ERROR "MAIN_OLDER '${MAIN_OLDER}': each entry must be 75, 86 or 89")
+  endif()
+  add_compile_definitions(BASALT_MAIN_OLDER_${_cc}=1)
+endforeach()
+if(MAIN_OLDER)
+  add_compile_definitions(BASALT_MAIN_OLDER=1)
+endif()
+# the peer files' extra code: the older capabilities the main targets do not already carry
+set(_basalt_peer_gencode "")
+foreach(_cc 86 89 75)
+  if(NOT _cc IN_LIST MAIN_OLDER)
+    list(APPEND _basalt_peer_gencode "--generate-code=arch=compute_${_cc},code=sm_${_cc}")
+  endif()
+endforeach()
 option(BASALT_NVTX "NVTX ranges and marks in domain basalt (header-only, no cost without a tool attached)" ON)
 # The define and the include stay global on purpose: trace.hpp's inline Scope/mark must compile the same in every
 # translation unit. A CUDA toolkit installed without its nvtx3 headers builds with NVTX off.
@@ -845,7 +865,7 @@ if(PEER_ADA)
     src/kernels/cuda/elementwise.cu
     src/models/deepseek41/prefill_ffn.cu   # swiglu_split_clamped: the activation of DeepSeek's peer prompt share
     src/models/hy4flash/kernels/ops.cu     # swiglu_split_clamped: the activation of Hy4-flash's peer prompt share
-    PROPERTIES COMPILE_OPTIONS "--generate-code=arch=compute_86,code=sm_86;--generate-code=arch=compute_89,code=sm_89;--generate-code=arch=compute_75,code=sm_75")
+    PROPERTIES COMPILE_OPTIONS "${_basalt_peer_gencode}")
 endif()
 
 # ---- kernels ----
@@ -922,11 +942,10 @@ set_source_files_properties(src/kernels/cuda/native_mmvq.cu src/kernels/cuda/nat
     src/models/qwen4exp/kernels/q80_proxy.cu
     src/models/qwen4exp/kernels/q80_vhead.cu
     PROPERTIES COMPILE_OPTIONS "--use_fast_math")
-if(PEER_ADA)
+if(PEER_ADA AND _basalt_peer_gencode)
   # the two-stage head's share of the vocabulary (q80p_vhead) runs on the peer, behind its window; appended, since the
   # line above sets this file's options
-  set_property(SOURCE src/models/qwen4exp/kernels/q80_vhead.cu APPEND PROPERTY COMPILE_OPTIONS
-               "--generate-code=arch=compute_86,code=sm_86;--generate-code=arch=compute_89,code=sm_89;--generate-code=arch=compute_75,code=sm_75")
+  set_property(SOURCE src/models/qwen4exp/kernels/q80_vhead.cu APPEND PROPERTY COMPILE_OPTIONS "${_basalt_peer_gencode}")
 endif()
 
 # ---- engine -----------------------------------------------------
@@ -2506,10 +2525,9 @@ if(BUILD_TESTING)
   target_link_libraries(peer_share_parity PRIVATE peer_share core ggml_quants ${_gpu_runtime_target})
   basalt_gpu_test(NAME peer_share_parity COMMAND peer_share_parity)
   set_tests_properties(peer_share_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
-  if(PEER_ADA)
+  if(PEER_ADA AND _basalt_peer_gencode)
     # its SwiGLU runs on the second card, which may be the sm_89 peer
-    set_property(SOURCE tests/prefill/peer_share_parity.cu APPEND PROPERTY COMPILE_OPTIONS
-                 "--generate-code=arch=compute_86,code=sm_86;--generate-code=arch=compute_89,code=sm_89;--generate-code=arch=compute_75,code=sm_75")
+    set_property(SOURCE tests/prefill/peer_share_parity.cu APPEND PROPERTY COMPILE_OPTIONS "${_basalt_peer_gencode}")
   endif()
   if(BASALT_MODEL_QWEN4EXP)
   add_executable(prefill_pinned_copy_test tests/models/qwen4exp/prefill/prefill_pinned_copy_test.cpp)
@@ -2787,4 +2805,28 @@ if(BUILD_TESTING)
     basalt_embed_manifest(direct_file_async_test)
     basalt_cpu_test(NAME direct_file_async_test COMMAND direct_file_async_test)
   endif()
+endif()
+
+# MAIN_OLDER: every target of this directory that builds for the default architecture (the main kernels) also gets the
+# older capabilities' code, as extra -real entries after the unchanged sm_120 entry. Targets pinned to
+# ${BASALT_CUDA_ARCH_A} (the sm_120a libraries) are left alone, as is tools/vision (its own project; phase 1 decodes
+# text only).
+if(MAIN_OLDER)
+  set(_basalt_main_archs ${CMAKE_CUDA_ARCHITECTURES})
+  foreach(_cc IN LISTS MAIN_OLDER)
+    list(APPEND _basalt_main_archs ${_cc}-real)
+  endforeach()
+  get_property(_basalt_targets DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} PROPERTY BUILDSYSTEM_TARGETS)
+  set(_basalt_older_n 0)
+  foreach(_t IN LISTS _basalt_targets)
+    get_target_property(_type ${_t} TYPE)
+    if(_type MATCHES "^(STATIC_LIBRARY|SHARED_LIBRARY|MODULE_LIBRARY|OBJECT_LIBRARY|EXECUTABLE)$")
+      get_target_property(_arch ${_t} CUDA_ARCHITECTURES)
+      if("${_arch}" STREQUAL "${CMAKE_CUDA_ARCHITECTURES}")
+        set_target_properties(${_t} PROPERTIES CUDA_ARCHITECTURES "${_basalt_main_archs}")
+        math(EXPR _basalt_older_n "${_basalt_older_n} + 1")
+      endif()
+    endif()
+  endforeach()
+  message(STATUS "basalt: MAIN_OLDER ${MAIN_OLDER}: ${_basalt_older_n} targets build for ${_basalt_main_archs}")
 endif()
