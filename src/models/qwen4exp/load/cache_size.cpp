@@ -1,3 +1,4 @@
+#include "basalt/core/diag.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/program/image_loan.hpp"
@@ -143,7 +144,15 @@ int cache_size(Context& context) {
         // most rows that leave them all resident (in steps of a slot's window), else the host-planned windows' rows
         {
             const int want = basalt::kernels::verify_window_rows(o.batch, o.spec);
-            const int floor_rows = std::min(want, std::max({o.spec, std::min(o.batch, basalt::kernels::kVerifyHostMaxT), 2}));
+            int floor_rows = std::min(want, std::max({o.spec, std::min(o.batch, basalt::kernels::kVerifyHostMaxT), 2}));
+            // --exp window_rows=N (fork, for an A/B): a floor under the rows when the experts do not all fit beside the
+            // slots' whole windows, at most the device-planned tail's rows (kVerifyDmMaxRows, the peer kernel's rings)
+            // and the slots' whole windows. 0 (absent): the floor above.
+            const int wr_flag = (int) basalt::core::exp_flag("window_rows", 0);
+            if (wr_flag > 0) {
+                const int wr = std::min({wr_flag, (int) basalt::kernels::kVerifyDmMaxRows, want});
+                floor_rows = std::max(floor_rows, wr);
+            }
             const int64_t fixed = reserve_b + ((int64_t) prefill_mib << 20) + mtp_bind + late_b;
             int rows = floor_rows;
             for (int r = want; r > floor_rows; r -= basalt::kernels::kVerifySegMaxT)
@@ -162,6 +171,9 @@ int cache_size(Context& context) {
             late_b += o.window_graph_bytes;
             if (rows < want)
                 basalt::log::info("basalt generate", "batch windows: %d rows (%d would leave experts out of VRAM)", rows, want);
+            if (wr_flag > 0)
+                basalt::log::info("basalt generate", "--exp window_rows=%d: batch windows of %d rows (floor %d, at most %d)",
+                                  wr_flag, rows, floor_rows, std::min((int) basalt::kernels::kVerifyDmMaxRows, want));
         }
         const int64_t base_b = reserve_b + ((int64_t) prefill_mib << 20) + mtp_bind + late_b;
         // the RAM copy of the experts the cache does not hold is page-locked and mapped, which takes device memory per
