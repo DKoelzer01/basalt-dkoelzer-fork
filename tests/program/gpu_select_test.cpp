@@ -241,7 +241,12 @@ int main() {
                                                       " cards (peer takes sm_89 in a -DPEER_ADA=ON build)");
         GpuChoice c = pick("", v);
         CHECK_STR(cards(c), "0");
+#if defined(BASALT_PEER_ADA)   // the sm_86 card is a usable peer there, so it is listed as unused too
+        CHECK_STR(c.warning,
+                  "GPU 1 (RTX 3090), GPU 2 (RTX 5090), GPU 3 (RTX 5060 Ti) unused; to use more cards set gpu (0,1 or all) and gpu-mode");
+#else
         CHECK_STR(c.warning, "GPU 2 (RTX 5090), GPU 3 (RTX 5060 Ti) unused; to use more cards set gpu (0,1 or all) and gpu-mode");
+#endif
         CHECK_STR(pick("1", v).error, kOlder86 ? "" : main_refusal("gpu 1", "GPU 1 (RTX 3090)", "sm_86"));
         CHECK_STR(pick("1,0", v, "peer").error,
                   kOlder86 ? older_alone("gpu 1,0", "GPU 1 (RTX 3090)", "sm_86") : main_refusal("gpu 1,0", "GPU 1 (RTX 3090)", "sm_86"));
