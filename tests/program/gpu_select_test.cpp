@@ -15,6 +15,23 @@ using namespace basalt::program;
 static const int kOursMinor = basalt::core::kCudaCCMinor;
 static const std::string kOurs = basalt::core::cuda_cc_name();
 
+// The fork's builds (FORK.md): an older card as the main card in a -DMAIN_OLDER build (86 also takes 89), and the
+// refusals that name that build option.
+#if defined(BASALT_MAIN_OLDER_86)
+static constexpr bool kOlder86 = true, kOlder89 = true;
+#elif defined(BASALT_MAIN_OLDER_89)
+static constexpr bool kOlder86 = false, kOlder89 = true;
+#else
+static constexpr bool kOlder86 = false, kOlder89 = false;
+#endif
+static std::string main_refusal(const std::string& head, const std::string& who, const std::string& arch) {
+    return head + ": " + who + " is " + arch + "; the main card must be compute capability " + basalt::core::cuda_cc_main_list() +
+           " (an RTX 30/40 main card needs a build with -DMAIN_OLDER=86;89)";
+}
+static std::string older_alone(const std::string& head, const std::string& who, const std::string& arch) {
+    return head + ": " + who + " is " + arch + ", an older main card: it runs alone in this build (name one card)";
+}
+
 static int g_fail = 0;
 #define CHECK(c)                                                              \
     do {                                                                      \
@@ -211,23 +228,31 @@ int main() {
     {
         const std::vector<GpuCard> v = {card(0, "RTX 5070 Ti", 12, kOursMinor, 896, 16), card(1, "RTX 3090", 8, 6, 936, 24),
                                         card(2, "RTX 5090", 12, kOursMinor, 1792, 32), card(3, "RTX 5060 Ti", 12, kOursMinor, 448, 16)};
-        CHECK_STR(pick("all", v, "peer").error, "gpu-mode peer: GPU 1 (RTX 3090) is sm_86; peer runs on " + kOurs + " cards");
+#if defined(BASALT_PEER_ADA)
+        CHECK_STR(pick("all", v, "peer").error, "");   // the fork's PEER_ADA build takes an sm_86 peer
+#else
+        CHECK_STR(pick("all", v, "peer").error, "gpu-mode peer: GPU 1 (RTX 3090) is sm_86; peer takes sm_89 in a -DPEER_ADA=ON build");
+#endif
         CHECK_STR(pick("0,2,3", v, "peer").error, "");
         CHECK_STR(cards(pick("3,2,0", v, "split")), "3,2,0");
-        CHECK_STR(pick("0,1", v, "split").error, "gpu-mode split: GPU 1 (RTX 3090) is sm_86; split and tensor run on " + kOurs + " cards");
-        CHECK_STR(pick("0,1", v, "tensor").error, "gpu-mode tensor: GPU 1 (RTX 3090) is sm_86; split and tensor run on " + kOurs + " cards");
+        CHECK_STR(pick("0,1", v, "split").error, "gpu-mode split: GPU 1 (RTX 3090) is sm_86; split and tensor run on " + kOurs +
+                                                     " cards (peer takes sm_89 in a -DPEER_ADA=ON build)");
+        CHECK_STR(pick("0,1", v, "tensor").error, "gpu-mode tensor: GPU 1 (RTX 3090) is sm_86; split and tensor run on " + kOurs +
+                                                      " cards (peer takes sm_89 in a -DPEER_ADA=ON build)");
         GpuChoice c = pick("", v);
         CHECK_STR(cards(c), "0");
         CHECK_STR(c.warning, "GPU 2 (RTX 5090), GPU 3 (RTX 5060 Ti) unused; to use more cards set gpu (0,1 or all) and gpu-mode");
-        CHECK_STR(pick("1", v).error, "gpu 1: GPU 1 (RTX 3090) is sm_86; the main card must be " + kOurs);
-        CHECK_STR(pick("1,0", v, "peer").error, "gpu 1,0: GPU 1 (RTX 3090) is sm_86; the main card must be " + kOurs);
+        CHECK_STR(pick("1", v).error, kOlder86 ? "" : main_refusal("gpu 1", "GPU 1 (RTX 3090)", "sm_86"));
+        CHECK_STR(pick("1,0", v, "peer").error,
+                  kOlder86 ? older_alone("gpu 1,0", "GPU 1 (RTX 3090)", "sm_86") : main_refusal("gpu 1,0", "GPU 1 (RTX 3090)", "sm_86"));
     }
     // An Ada (sm_89) card: never the main card; a peer only in a -DPEER_ADA=ON build; never in split or tensor
     {
         const std::vector<GpuCard> v = {card(0, "RTX 5080", 12, kOursMinor, 960, 16), card(1, "RTX 4060 Ti", 8, 9, 288, 16)};
-        CHECK_STR(pick("1,0", v, "peer").error, "gpu 1,0: GPU 1 (RTX 4060 Ti) is sm_89; the main card must be " + kOurs);
-        CHECK_STR(pick("1,0", v, "split").error, "gpu 1,0: GPU 1 (RTX 4060 Ti) is sm_89; the main card must be " + kOurs);
-        CHECK_STR(pick("1", v).error, "gpu 1: GPU 1 (RTX 4060 Ti) is sm_89; the main card must be " + kOurs);
+        const std::string ti = "GPU 1 (RTX 4060 Ti)";
+        CHECK_STR(pick("1,0", v, "peer").error, kOlder89 ? older_alone("gpu 1,0", ti, "sm_89") : main_refusal("gpu 1,0", ti, "sm_89"));
+        CHECK_STR(pick("1,0", v, "split").error, kOlder89 ? older_alone("gpu 1,0", ti, "sm_89") : main_refusal("gpu 1,0", ti, "sm_89"));
+        CHECK_STR(pick("1", v).error, kOlder89 ? "" : main_refusal("gpu 1", ti, "sm_89"));
         CHECK_STR(pick("0,1", v, "split").error,
                   "gpu-mode split: GPU 1 (RTX 4060 Ti) is sm_89; split and tensor run on " + kOurs + " cards (peer takes sm_89 in a -DPEER_ADA=ON build)");
         CHECK_STR(pick("all", v, "tensor").error,
@@ -250,8 +275,9 @@ int main() {
     // A first card Basalt cannot run: unset is an error.
     {
         const std::vector<GpuCard> v = {card(0, "RTX 4090", 8, 9, 1008, 24), card(1, "RTX 5090", 12, kOursMinor, 1792, 32)};
-        CHECK_STR(pick("", v).error, "gpu 0: GPU 0 (RTX 4090) is sm_89; the main card must be " + kOurs);
-        CHECK_STR(pick("all", v, "peer").error, "gpu all: GPU 0 (RTX 4090) is sm_89; the main card must be " + kOurs);
+        const std::string g4090 = "GPU 0 (RTX 4090)";
+        CHECK_STR(pick("", v).error, kOlder89 ? "" : main_refusal("gpu 0", g4090, "sm_89"));
+        CHECK_STR(pick("all", v, "peer").error, kOlder89 ? older_alone("gpu all", g4090, "sm_89") : main_refusal("gpu all", g4090, "sm_89"));
         CHECK_STR(cards(pick("1", v)), "1");
     }
     // No card list (no management library, no CUDA_VISIBLE_DEVICES): numbers pass, all cannot run.
