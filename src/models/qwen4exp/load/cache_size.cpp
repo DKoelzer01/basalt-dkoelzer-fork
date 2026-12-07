@@ -1,3 +1,4 @@
+#include "basalt/core/diag.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/kernels/sampler.hpp"
@@ -8,6 +9,7 @@
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include "window_rows.hpp"
 #include "late_bytes.hpp"
 #include "context.hpp"
@@ -180,8 +182,20 @@ int cache_size(Context& context) {
         const LateBytes bare = late_bytes(la, 0, 0, false);   // all but the windows and their graphs
         const int64_t fixed = reserve_b + ((int64_t) prefill_mib << 20) + (int64_t) (bare.held() + bare.first) + gs_b;
         const int want = basalt::kernels::verify_window_rows(o.batch, o.spec);
-        const int rows = auto_window_rows(o.batch, o.spec, K, batch_windows, multi_gpu, (int64_t) free_b - fixed,
-                                          (int64_t) expert_total_bytes, window_b);
+        int rows = auto_window_rows(o.batch, o.spec, K, batch_windows, multi_gpu, (int64_t) free_b - fixed,
+                                    (int64_t) expert_total_bytes, window_b);
+        // --exp window_rows=N (fork; live on the server since 12-08): a floor under the rows chosen above, at most the
+        // device-planned tail's rows (kVerifyDmMaxRows, a peer's windows being as wide as one card's) and the slots'
+        // whole windows. 0 (absent): unchanged.
+        const int wr_flag = (int) basalt::core::exp_flag("window_rows", 0);
+        const int wr_cap = std::min({(int) basalt::kernels::kVerifyDmMaxRows,
+                                     (int) (basalt::kernels::kDmCap / std::max<int64_t>(1, K)), want});
+        const int auto_rows = rows;
+        if (wr_flag > 0) {
+            rows = std::max(rows, std::min(wr_flag, wr_cap));
+            basalt::log::info("basalt generate", "--exp window_rows=%d: batch windows of %d rows (auto %d, at most %d)",
+                              wr_flag, rows, auto_rows, wr_cap);
+        }
         o.window_rows = rows;
         context.window_arena_planned =
             o.serve ? basalt::core::Verifier::arena_bytes(g, la.head, n_vocab, la.k, la.max_cells, rows) : 0;
