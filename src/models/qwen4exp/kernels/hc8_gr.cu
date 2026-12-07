@@ -196,8 +196,15 @@ __device__ void hc8_down(const Hc8Gr& p, int c, int grp) {
     cl.sync();   // the other CTAs have read this one's partials
 #endif
 }
+// Below sm_90 (a MAIN_OLDER device pass) hc8_down is a trap stub and the kernel carries no cluster attribute: the
+// Windows nvcc refuses __cluster_dims__ there ("not supported for this GPU architecture").
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+#define HC8_DOWN_CLUSTER_DIMS
+#else
+#define HC8_DOWN_CLUSTER_DIMS __cluster_dims__(MAX_HC, 1, 1)
+#endif
 template <int TT>
-__global__ void __cluster_dims__(MAX_HC, 1, 1) __launch_bounds__(DOWN_THREADS) hc8_down_kernel(Hc8Gr p) {
+__global__ void HC8_DOWN_CLUSTER_DIMS __launch_bounds__(DOWN_THREADS) hc8_down_kernel(Hc8Gr p) {
     hc8_down<TT>(p, blockIdx.x, blockIdx.y);
 }
 

@@ -398,8 +398,15 @@ __global__ void __launch_bounds__(128) f32_rows_dot_kernel(const float* __restri
 constexpr int GP_AHEAD = 1;   // K / GP_S must be a multiple of 32 GP_AHEAD
 constexpr int GP_S = 8, GP_TT = 64;
 // In: FP32 x (two BF16 terms) or BF16 x (exact: one term); GP_HV the value heads (48 or 32)
+// Below sm_90 (a MAIN_OLDER device pass) the kernel is a trap stub and carries no cluster attribute: the Windows nvcc
+// refuses __cluster_dims__ there ("not supported for this GPU architecture").
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+#define GP_CLUSTER_DIMS
+#else
+#define GP_CLUSTER_DIMS __cluster_dims__(1, 1, GP_S)
+#endif
 template <class In, int GP_HV>
-__global__ void __cluster_dims__(1, 1, GP_S) __launch_bounds__(128)
+__global__ void GP_CLUSTER_DIMS __launch_bounds__(128)
     gdn_gating_proj_kernel(const In* __restrict__ x, const uint16_t* __restrict__ w, const float* __restrict__ dt,
                            const float* __restrict__ ssm_a, float* __restrict__ gate, float* __restrict__ beta, int64_t T,
                            int64_t K) {
