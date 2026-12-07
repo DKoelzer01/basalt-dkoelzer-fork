@@ -11,6 +11,7 @@ Everything else, and every upstream document, is upstream's.
 | peer512 | in peer mode the device-planned MoE tail also takes 512-wide experts (Qwen4-35B-A3B), instead of falling back to host planning | none (peer mode) |
 | R5 | the peer kernel's rings hold 16 rows (8 routed experts), so a peer round is no longer capped at 12 rows | none (peer mode) |
 | Upstream PR #1681 (unmerged, head a6a616f2, by poakes28) | full draft windows give a round's spare rows out when every slot drafts (3 slots over 8 rows: 3, 3, 2 instead of 2, 2, 2); rounds that divide evenly are unchanged | none (always on) |
+| Upstream PR #1683 (branch `exp/r071-1683` only; unmerged, head 05fb703b, by FeepingCreature) | a batch slot's KV grow that does not fit beside other slots' cells takes the expert cache's tail down to its floor instead of refusing (no more waits or `finish=room` ends while the cache holds slots above its floor) | none (always on) |
 | Window rows floor | a floor under serve's batch-window rows when the experts do not all fit in VRAM (otherwise max(spec, slots) = 8 at 4 slots), at most 16 (the peer kernel's rings) and the slots' whole windows; the rows are logged at start. Absent or 0: unchanged | `--exp window_rows=N` (e.g. 16) |
 | Older main card | `-DMAIN_OLDER=86;89` lets an RTX 30/40 card be the main card (Qwen4 models, `serve` only, prompts through decode windows); no drafter by default | `-DMAIN_OLDER=89` (build), `--exp older_mtp=1` (MTP drafter, experimental), `--exp older_paths=1` (an sm_120 card takes the older card's paths, for testing) |
 
