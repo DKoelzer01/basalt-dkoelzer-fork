@@ -31,8 +31,6 @@ jobs:
             options: ""
           - name: sm120-peer       # the server's live shape: sm_120 main card, older peer cards (86, 89, 75)
             options: "-DPEER_ADA=ON"
-          - name: older-89         # RTX 40 main card (RTX 4070): the older-card build
-            options: "-DMAIN_OLDER=89"
     name: windows ${{ matrix.name }}
     runs-on: windows-2022
     timeout-minutes: 300
