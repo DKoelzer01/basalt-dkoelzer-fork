@@ -67,6 +67,28 @@ jobs:
       - name: Build
         run: cmake --build build -j "$(nproc)" -- -k 0
 
+      # (fork, 12-10) a runnable binary for the PC, which has no MSVC: the executables and DLLs basalt.exe sits with,
+      # plus data/, laid out like upstream's Windows archive (bin/, data/); CUDA 13 comes from the PC's toolkit on PATH.
+      - name: Package binaries
+        if: matrix.name == 'sm120'
+        run: |
+          exe="$(find build -name basalt.exe | head -1)"
+          test -n "$exe"
+          mkdir -p out/bin
+          cp "$(dirname "$exe")"/*.exe out/bin/
+          cp "$(dirname "$exe")"/*.dll out/bin/ 2>/dev/null || true
+          cp -r data out/ 2>/dev/null || true
+          git rev-parse HEAD > out/COMMIT
+          ls -la out/bin
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: matrix.name == 'sm120'
+        with:
+          name: basalt-windows-${{ matrix.name }}
+          path: out/
+          if-no-files-found: error
+          retention-days: 7
+
       - name: CPU tests
         run: |
           mkdir -p build/tmp
