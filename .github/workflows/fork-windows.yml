@@ -72,8 +72,8 @@ jobs:
       - name: Package binaries
         if: matrix.name == 'sm120'
         run: |
-          # Python, not `find`: on the Windows runner, PATH can put System32's find.exe ahead of GNU find
-          exe="$(python -c "import pathlib,sys; h=sorted(pathlib.Path('build').rglob('basalt.exe')); print(h[0].as_posix() if h else '')")"
+          # the build links basalt.exe into the checkout's bin/ (not build/); Python, not `find` (System32's find.exe)
+          exe="$(python -c "import pathlib; h=sorted(pathlib.Path('bin').glob('basalt.exe'))+sorted(pathlib.Path('build').rglob('basalt.exe')); print(h[0].as_posix() if h else '')")"
           echo "basalt.exe: $exe"
           test -n "$exe"
           mkdir -p out/bin
