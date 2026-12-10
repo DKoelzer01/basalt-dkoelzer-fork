@@ -72,7 +72,9 @@ jobs:
       - name: Package binaries
         if: matrix.name == 'sm120'
         run: |
-          exe="$(find build -name basalt.exe | head -1)"
+          # Python, not `find`: on the Windows runner, PATH can put System32's find.exe ahead of GNU find
+          exe="$(python -c "import pathlib,sys; h=sorted(pathlib.Path('build').rglob('basalt.exe')); print(h[0].as_posix() if h else '')")"
+          echo "basalt.exe: $exe"
           test -n "$exe"
           mkdir -p out/bin
           cp "$(dirname "$exe")"/*.exe out/bin/
