@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import io
+import os
 import re
 import select
 import selectors
@@ -36,9 +37,24 @@ def _size_text(n: int) -> str:
     return f"{n >> 20} MiB" if n >= 1 << 20 else f"{n >> 10} KiB"
 
 
+# (deweyserver 2026-12-08) a request that names no max_tokens gets this cap instead of the rest of the context (262k: an
+# empty request free-generated for 15 s); 0 = the old behaviour. An explicit 0 / -1 still means the rest of the context.
+DEFAULT_MAX_TOKENS = int(os.environ.get("BASALT_DEFAULT_MAX_TOKENS", "0") or 0)
+
+
+def _require_messages(req: dict) -> None:
+    """(deweyserver 2026-12-08) An empty body or no messages is a 400, not a reply to the bare chat template."""
+    msgs = req.get("messages")        # a list, or the list as a JSON string (some clients): only absent or empty is refused
+    if msgs is None or (isinstance(msgs, (list, str)) and not (msgs.strip() if isinstance(msgs, str) else msgs)) \
+            or (isinstance(msgs, str) and msgs.strip() == "[]"):
+        raise ValueError("messages: a non-empty list (an empty or missing request body is refused)")
+
+
 def _checked_max_tokens(req: dict, *keys: str) -> int:
-    """Validate max_completion_tokens / max_tokens (int, not bool; None/0/-1 = rest of context)."""
+    """Validate max_completion_tokens / max_tokens (int, not bool; 0/-1 = rest of context; none given: DEFAULT_MAX_TOKENS)."""
     picked = 0
+    if all(req.get(k) is None for k in keys):
+        return DEFAULT_MAX_TOKENS
     for key in keys:
         v = req.get(key)
         if v is None:

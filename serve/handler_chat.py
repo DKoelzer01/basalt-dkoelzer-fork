@@ -21,7 +21,7 @@ from serve.prompt import ContextOverflow, primed
 from serve.service import _debug_req
 from serve.api.structured import anthropic_format, check_format
 from serve.util.text import stop_strings
-from serve.handler_body import _checked_max_tokens, _clean_log_token
+from serve.handler_body import _checked_max_tokens, _clean_log_token, _require_messages
 
 
 HOSTED_TOOLS_NOTED_MAX = 64                 # cap tracked unknown hosted-tool names per service
@@ -31,6 +31,7 @@ class ChatRoutes:
     """The Handler methods behind /v1/chat/completions, /v1/responses and /v1/messages."""
 
     def _openai(self, req):
+        _require_messages(req)
         messages, tools, kw = openai_to_messages(req)
         tools, force = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)   # a bad choice is a 400 before streaming
         check_format(req.get("response_format"))
@@ -260,6 +261,7 @@ class ChatRoutes:
         return ids, thinking, tools, max_new, asm, req, force
 
     def _anthropic(self, req):
+        _require_messages(req)
         messages, tools, kw = anthropic_to_messages(req, self.svc.anthropic_think_unasked)
         tools, force = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)   # "any" / {"type": "tool", "name": N}
         max_new = _checked_max_tokens(req, "max_tokens")           # 0/-1: the rest of the context
