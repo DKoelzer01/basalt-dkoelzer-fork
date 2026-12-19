@@ -9,7 +9,7 @@ not needed (see the last section).
 
 | Patch | What it adds | Flag | Ported to |
 | --- | --- | --- | --- |
-| Turing peer | the peer kernels also run on an sm_75 card (RTX 20); arch-guarded fallbacks for int8 MMA, cp.async (and the L2 policy) and `__reduce_add_sync`; sm_80+ code unchanged | `-DPEER_TURING=ON` (build; new, was part of `-DPEER_ADA=ON`) | `cmake/core_libs.cmake` (appends sm_75 to `BASALT_PEER_ARCH_FLAGS`), `CMakeLists.txt` (the option), `include/basalt/core/cuda_cc.hpp` (`cuda_cc_peer_compiled`, which upstream made the one peer-arch check: `gpu_peer_supported` and the LM head split read it; re-ported at 0.10.0), `src/program/gpu_select.cpp` (the refusal hint), `src/prefill/mmq/mmq_common.cuh` (floor 7.5), the guarded kernels in `src/prefill/mmq/mma.cuh`, `src/models/qwen4exp/kernels/q80_vhead.cu`, `src/kernels/cuda/gdn_window.cu`, `src/kernels/cuda/expert_tile.cuh` |
+| Turing peer | the peer kernels also run on an sm_75 card (RTX 20); arch-guarded fallbacks for int8 MMA, cp.async (and the L2 policy) and `__reduce_add_sync`; sm_80+ code unchanged | `-DPEER_TURING=ON` (build; new, was part of `-DPEER_ADA=ON`) | `cmake/core_libs.cmake` (appends sm_75 to `BASALT_PEER_ARCH_FLAGS`), `CMakeLists.txt` (the option), `include/basalt/core/cuda_cc.hpp` (`cuda_cc_peer_compiled`, which upstream made the one peer-arch check: `gpu_peer_supported` and the LM head split read it; re-ported at 0.10.0), `src/program/gpu_select.cpp` (the refusal hint), `src/prefill/mmq/mmq_common.cuh` (floor 7.5), the guarded kernels in `src/prefill/mmq/mma.cuh`, `src/models/qwen4exp/kernels/q80_vhead.cu`, `src/kernels/cuda/gdn_window.cu`, `src/kernels/cuda/expert_tile.cuh`; at 0.10.0 also `src/kernels/cuda/mxfp4_cpasync.cuh` (cp.async; the qwen4exp peer tail and Mistral 5's peer experts include it) and `src/kernels/cuda/exl3_rows.cuh` (fp16 m16n8k16 as two m16n8k8), new peer code since 0.8.0 that failed ptxas for sm_75 |
 | Window rows floor (live on the server since 12-08, `--exp window_rows=16`) | a floor under serve's batch-window rows, at most `kVerifyDmMaxRows`, `kDmCap / k` and the slots' whole windows; logged at start. Absent or 0: unchanged | `--exp window_rows=N` | `src/models/qwen4exp/load/cache_size.cpp` (re-ported at 0.8.0: the floor goes after `auto_window_rows` in the rewritten sizing; applies unchanged at 0.10.0) |
 | Empty request / default max_tokens | serve: a request with no or empty `messages` is a 400 (`/v1/chat/completions`, `/v1/messages`); a request naming no max_tokens gets `BASALT_DEFAULT_MAX_TOKENS` (also `/v1/completions`) | `BASALT_DEFAULT_MAX_TOKENS=N` (environment; 0/unset = the rest of the context) | `serve/handler_body.py`, `serve/handler_chat.py` (upstream 0.10.0 still treats absent `messages` as an empty list) |
 | Tests | `gpu_select_test` covers an sm_75 card: never main, never split/tensor, a peer only with `BASALT_PEER_TURING` | none | `tests/program/gpu_select_test.cpp` |
@@ -17,6 +17,10 @@ not needed (see the last section).
 ## Dropped at this rebase (v0.10.0)
 
 None. v0.8.0 to v0.10.0 added no sm_75 peer, no floor under the window rows and no refusal of an empty request.
+
+Mistral 5 Nano's second card (`--gpu-mode peer`, upstream lists an sm_86 peer) is covered by the Turing patch at build and
+card-selection level: `src/models/mistral5/kernels/peer.cu` and the shared expert kernels carry the peer arch flags, and its
+`gpu_modes` lets an older peer in through `cuda_cc_peer_compiled`. Not run on a 2080 yet.
 
 ## Dropped at the rebase onto v0.8.0
 
