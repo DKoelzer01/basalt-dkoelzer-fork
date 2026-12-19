@@ -335,6 +335,8 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         if (!(w.in_gate_up = small_f32(b + "ffn_gate.input_scale", reads, file, err)) ||
             !(w.in_down = small_f32(b + "ffn_down.input_scale", reads, file, err)))
             return fail(err);
+        w.attn_norm_here = w.attn_norm;
+        if (l > 0 && card_of(l) != card_of(l - 1) && !(w.attn_norm_here = norm(b + "attn_norm.weight", true, err))) return fail(err);
     }
     load_dev_ = device_;
 

@@ -203,8 +203,10 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
     const int E = g.n_embd;
     const int64_t qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd, QG = 2 * qd + 2 * kd, F = g.n_ff;
     // a layer's attention input, its norm on the card of the layer before (model.cpp): the next layer's at a layer's end
-    const auto attn_input = [&](int l) { fp4d::rms_norm_quantize(x_, m.layer(l).attn_norm, g.rms_eps, rows, E, a4_, gs_, nullptr, st); };
-    if (l0 == 0 || own_input) attn_input(l0);
+    // (a layer's attn_norm is on the card before it, whose last layer makes the next card's input; a card that makes its
+    // first layer's input itself reads the copy on its own card)
+    const auto attn_input = [&](const float* w) { fp4d::rms_norm_quantize(x_, w, g.rms_eps, rows, E, a4_, gs_, nullptr, st); };
+    if (l0 == 0 || own_input) attn_input(m.layer(l0).attn_norm_here);
     constexpr int kSlice = 4;
     for (int l = l0; l < l1; ++l) {
         if (paced && l % kSlice == 0) {
@@ -238,7 +240,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         FfnEnd fe;
         fe.x = x_, fe.mlp = mlp_, fe.n_post = w.post_ffw, fe.eps_post = g.post_eps, fe.eps = g.rms_eps;
         ffn_end(fe, rows, E, st);
-        if (l + 1 < g.n_layers) attn_input(l + 1);
+        if (l + 1 < g.n_layers) attn_input(m.layer(l + 1).attn_norm);
         for (int j = 0; j < kTaps; ++j)
             if (kTapLayers[j] == l) drafter_tap(j, x_, rows, st);
         if (paced && (l % kSlice == kSlice - 1 || l + 1 == l1)) cudaEventRecord(pace_[(l / kSlice) % 2], st);
@@ -271,7 +273,7 @@ void PromptPath::forward_a16(int l0, int l1, int rows, int64_t pos0, const int32
     const int64_t qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd, QG = 2 * qd + 2 * kd, F = g.n_ff;
     if (!older_ || l0 <= 0) throw std::logic_error("museglimmer prompt: forward_a16 runs an older card's layers of a split");
     // the first layer's attention input as a decode window's (the weightless-offset norm of the residual, bf16 rows)
-    wg::norm_pack(x_, m.layer(l0).attn_norm, g.rms_eps, E, rows, a16_, nullptr, st);
+    wg::norm_pack(x_, m.layer(l0).attn_norm_here, g.rms_eps, E, rows, a16_, nullptr, st);   // (attn_norm is on the card before)
     for (int l = l0; l < l1; ++l) {
         const LayerWeights& w = m.layer(l);
         const LayerShape& s = w.sh;
