@@ -29,8 +29,8 @@ class PromptPath {
 public:
     ~PromptPath();
     bool init(const MuseGlimmerModel& m, std::string& err);
-    /// The device bytes init takes for a model of geometry `g`.
-    static uint64_t bytes(const Geometry& g);
+    /// The device bytes init takes for a model of geometry `g` (`older`: on an older card of a split, its A16 buffers too).
+    static uint64_t bytes(const Geometry& g, bool older = false);
     /// One chunk: `rows` (at most kChunk) tokens at positions pos0.. through every layer, their keys and values written to
     /// `caches` ([layer]); no head. Queued on `st`; `tokens` are host memory, staged before the call returns. `paced`: decode
     /// windows run beside it (PrefillRequest::beside): its layers go out a slice at a time against the step budget
@@ -60,8 +60,16 @@ public:
     /// Layers l0 .. l1 - 1 of a chunk of `rows` rows at positions `pos` (device, pos0..). l0 == 0: from the embedded rows
     /// in x_rows(); l0 > 0: the caller has written x_rows() (the residual) and a4_rows(), gs_rows() (layer l0's attention
     /// input). After it, x_rows() holds the residual and, l1 < n_layers, a4_rows(), gs_rows() layer l1's attention input.
+    /// `own_input` (l0 > 0): layer l0's attention input from x_rows() here (the card before is an older one, whose chunk
+    /// leaves only the residual).
     void forward(int l0, int l1, int rows, int64_t pos0, const int32_t* pos, const std::vector<SegKv>& caches, cudaStream_t st,
-                 bool paced);
+                 bool paced, bool own_input = false);
+    /// [split] On an older card (a peer architecture: no FP4 tensor cores), layers l0 .. l1 - 1 (l0 > 0) from the residual in
+    /// x_rows() alone: every product A16 as a decode window computes it (the release's NVFP4 values in bf16 against bf16 rows,
+    /// FP32 sums) on the card's BF16 tensor cores (cuBLAS, the weights written out a block of rows at a time), the
+    /// attention and the glue the same kernels. Leaves x_rows() the residual (a4_rows() is not written).
+    void forward_a16(int l0, int l1, int rows, int64_t pos0, const int32_t* pos, const std::vector<SegKv>& caches, cudaStream_t st);
+    bool older() const { return older_; }
     float* x_rows() const { return x_; }       ///< the residual rows [kChunk][E] (fp32)
     void* a4_rows() const { return a4_; }      ///< a product's input rows as NVFP4 (fp4_dense::act_bytes(rows, cols))
     float* gs_rows() const { return gs_; }     ///< and their token scales [kChunk]
@@ -85,6 +93,16 @@ private:
     void* a4d_ = nullptr;                                       // the SwiGLU as the down product's FP4 input [C][n_ff]
     float* gsd_ = nullptr;                                      // and its token scales [C]
     uint16_t* wb_ = nullptr;                                    // product's (the drafter's matrices)
+    // [older card] forward_a16's buffers: the products' bf16 inputs [C][max(E, qd)], the SwiGLU's [C][F], a block of a
+    // matrix's rows as bf16, the gate's and up's sums of a block [C][kA16Rows]
+    bool older_ = false;
+    uint16_t *a16_ = nullptr, *a16h_ = nullptr, *wblk_ = nullptr;
+    float *gblk_ = nullptr, *ublk_ = nullptr;
+    static constexpr int64_t kA16Bytes = 32ll << 20;            // a block of a matrix's rows as bf16, at most
+    static constexpr int64_t kA16Rows = 2048;                   // the SwiGLU's rows a block
+    /// y[t * ld + r] = scale * (w's rows as bf16) . act[t] for t < rows (act [rows][w.K] bf16), the matrix a block of rows
+    /// at a time through wblk_ on cuBLAS (FP32 sums)
+    void product_a16(const Mat& w, int64_t r0, int64_t n, float* y, int64_t ld, const uint16_t* act, int rows, cudaStream_t st);
     static constexpr size_t kBlasWorkspace = 32u << 20;
     void* blas_ = nullptr;                                      // cublasHandle_t
     std::unique_ptr<MainCardBlas> main_bits_;                   // [split] on a later card: the main card's algorithms

@@ -1,6 +1,7 @@
 #include "gpu.hpp"
 
 #include "basalt/core/card_link.hpp"
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/kernels/wait_abort.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/multi_gpu.hpp"
@@ -67,6 +68,11 @@ std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_ca
             gc.cards.push_back(c);
             chosen_cards.push_back(c.info);
         }
+        // a split with an older card (GpuModes::split_older) divides by free VRAM, not main card first: the older card
+        // runs its layers at its own memory speed, and the cards' KV pools stay in proportion for the slots
+        for (size_t d = 1; gc.main_first && d < gc.cards.size(); ++d)
+            if (gc.cards[d].info.cc_major != 0 && !basalt::core::cuda_cc_is_ours(gc.cards[d].info.cc_major, gc.cards[d].info.cc_minor))
+                gc.main_first = false;
         return true;
     };
     if (choice.error.empty() && !o.peer_reserves_mib.empty()) {

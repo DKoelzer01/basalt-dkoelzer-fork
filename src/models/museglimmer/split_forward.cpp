@@ -221,7 +221,9 @@ bool Session::split_window(int rows, int head, int64_t full_keys, float* logits,
 }
 
 // ---- a prompt chunk or a picture's rows: each card's prompt path in turn, the residual and the next layer's input
-// copied to the next card (no rounding at the cut); the main card's stream waits for the last card.
+// copied to the next card (no rounding at the cut); the main card's stream waits for the last card. An older card
+// (CardCut::older) takes the residual alone and runs its layers A16 (PromptPath::forward_a16); the card after one makes
+// its first layer's input itself.
 void Session::split_prompt(const int32_t* tokens, const float* pic, int n, int64_t pos0) {
     SplitShared& sp = *sh_->split;
     const int E = g_.n_embd;
@@ -241,10 +243,14 @@ void Session::split_prompt(const int32_t* tokens, const float* pic, int n, int64
         p.taps_to(&sh_->prompt, stream_);
         cudaStreamWaitEvent(cd.stream, before.done, 0);
         const int32_t* pos = p.positions(n, pos0, cd.stream);
+        const bool older = m_.cut().older_card(c), after_older = m_.cut().older_card(c - 1);
         cudaMemcpyPeerAsync(p.x_rows(), cd.dev, prev->x_rows(), before.dev, (size_t) n * E * 4, cd.stream);
-        cudaMemcpyPeerAsync(p.a4_rows(), cd.dev, prev->a4_rows(), before.dev, basalt::prefill::fp4_dense::act_bytes(n, E), cd.stream);
-        cudaMemcpyPeerAsync(p.gs_rows(), cd.dev, prev->gs_rows(), before.dev, (size_t) n * 4, cd.stream);
-        p.forward(m_.cut().begin(c), m_.cut().end(c), n, pos0, pos, caches_, cd.stream, false);
+        if (!older && !after_older) {
+            cudaMemcpyPeerAsync(p.a4_rows(), cd.dev, prev->a4_rows(), before.dev, basalt::prefill::fp4_dense::act_bytes(n, E), cd.stream);
+            cudaMemcpyPeerAsync(p.gs_rows(), cd.dev, prev->gs_rows(), before.dev, (size_t) n * 4, cd.stream);
+        }
+        if (older) p.forward_a16(m_.cut().begin(c), m_.cut().end(c), n, pos0, pos, caches_, cd.stream);
+        else p.forward(m_.cut().begin(c), m_.cut().end(c), n, pos0, pos, caches_, cd.stream, false, after_older);
         prev = &p;
         prev_st = cd.stream;
     }
