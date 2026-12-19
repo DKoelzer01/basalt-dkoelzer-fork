@@ -87,6 +87,8 @@ struct GpuModes {
     int peer = 0, split = 0, tensor = 0;
     bool peer_ada = false;          ///< its peers' kernels are among those -DPEER_ADA=ON / -DPEER_AMPERE=ON compile for an older card
     bool split_main_first = false;  ///< its split fills the main card first (GpuCards::main_first)
+    bool split_older = false;       ///< its split takes an older card the build has peer code for (sm_89 / sm_86 / sm_80 with
+                                    ///< -DPEER_ADA=ON / -DPEER_AMPERE=ON): that card runs its layers on its own kernels
 };
 
 /// Empty when `model` runs the choice's mode on that many cards of `visible`; else the refusal naming the model and the
