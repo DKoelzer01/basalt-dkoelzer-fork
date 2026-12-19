@@ -211,6 +211,17 @@ if(BASALT_PEER_ARCH_FLAGS)
       src/kernels/cuda/native_mmvq_wide_kquant.cu
       APPEND PROPERTY COMPILE_OPTIONS ${BASALT_PEER_ARCH_FLAGS})
 endif()
+# Muse Glimmer's layer split takes an older card (GpuModes::split_older: sm_89 / sm_86 / sm_80 in a -DPEER_ADA / -DPEER_AMPERE
+# build): its layers' attention and glue run there (the prompt attention's tiles by cp.async, attn_prompt.cu). Here and not in
+# museglimmer.cmake: model_libs.cmake is read before this file sets BASALT_PEER_ARCH_FLAGS.
+if(BASALT_PEER_ARCH_FLAGS AND BASALT_MODEL_MUSEGLIMMER)
+  set_property(SOURCE
+      src/models/museglimmer/kernels/attn.cu
+      src/models/museglimmer/kernels/attn_mma.cu
+      src/models/museglimmer/kernels/attn_prompt.cu
+      src/models/museglimmer/kernels/glue.cu
+      APPEND PROPERTY COMPILE_OPTIONS ${BASALT_PEER_ARCH_FLAGS})
+endif()
 
 # ---- engine -----------------------------------------------------
 # The COMPOSED layer lives here and not in `core`, because it calls kernels and `kernels`
