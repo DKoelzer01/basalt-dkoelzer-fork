@@ -19,6 +19,7 @@ import argparse
 import json
 import math
 import re
+import struct
 import subprocess
 import sys
 import time
@@ -27,6 +28,17 @@ from typing import Protocol
 
 HERE = Path(__file__).resolve().parent
 PROMPTS = ("conv", "struct", "prose")
+
+
+def pack_arch(model: str) -> str | None:
+    """general.architecture from a .basalt pack's meta section (None when unreadable or absent)."""
+    sys.path.insert(0, str(HERE))
+    try:
+        from model_file import ModelFile
+        meta = json.loads(ModelFile(model, versions=(1, 2, 3)).read("meta"))
+    except (ImportError, OSError, ValueError, KeyError, struct.error):
+        return None
+    return (meta.get("gguf_kv") or {}).get("general.architecture")
 
 
 def fixture_ids(fixtures: Path, name: str) -> str:
@@ -194,6 +206,9 @@ def main() -> int:
     if not re.fullmatch(r"[1-9][0-9]*(,[1-9][0-9]*)*", a.slots) or a.tokens < 1:
         ap.error("--slots and --tokens must be positive")
     fixtures = Path(a.fixtures) if a.fixtures else HERE.parent / "data" / "bench"
+    arch = pack_arch(a.model)
+    if arch and (fixtures / arch).is_dir():   # the model's own prompts (another tokenizer's ids can be past its vocabulary)
+        fixtures = fixtures / arch
 
     def prompt_ids(name: str) -> str:
         ids = fixture_ids(fixtures, name)
