@@ -246,8 +246,13 @@ int main() {
 #endif
         CHECK_STR(pick("0,2,3", v, "peer").error, "");
         CHECK_STR(cards(pick("3,2,0", v, "split")), "3,2,0");
+#if defined(BASALT_PEER_AMPERE)
+        // the build has the card's peer code: the split takes it, and the model decides (check_gpu_modes)
+        CHECK_STR(cards(pick("0,1", v, "split")), "0,1");
+#else
         CHECK_STR(pick("0,1", v, "split").error,
                   "gpu-mode split: GPU 1 (RTX 3090) is sm_86; split and tensor run on " + kOurs + " cards (peer takes sm_86 in a -DPEER_AMPERE=ON build)");
+#endif
         CHECK_STR(pick("0,1", v, "tensor").error,
                   "gpu-mode tensor: GPU 1 (RTX 3090) is sm_86; split and tensor run on " + kOurs + " cards (peer takes sm_86 in a -DPEER_AMPERE=ON build)");
         GpuChoice c = pick("", v);
@@ -266,8 +271,12 @@ int main() {
         CHECK_STR(pick("1,0", v, "peer").error, "gpu 1,0: GPU 1 (RTX 4060 Ti) is sm_89; the main card must be " + kOurs);
         CHECK_STR(pick("1,0", v, "split").error, "gpu 1,0: GPU 1 (RTX 4060 Ti) is sm_89; the main card must be " + kOurs);
         CHECK_STR(pick("1", v).error, "gpu 1: GPU 1 (RTX 4060 Ti) is sm_89; the main card must be " + kOurs);
+#if defined(BASALT_PEER_ADA)
+        CHECK_STR(cards(pick("0,1", v, "split")), "0,1");
+#else
         CHECK_STR(pick("0,1", v, "split").error,
                   "gpu-mode split: GPU 1 (RTX 4060 Ti) is sm_89; split and tensor run on " + kOurs + " cards (peer takes sm_89 in a -DPEER_ADA=ON build)");
+#endif
         CHECK_STR(pick("all", v, "tensor").error,
                   "gpu-mode tensor: GPU 1 (RTX 4060 Ti) is sm_89; split and tensor run on " + kOurs + " cards (peer takes sm_89 in a -DPEER_ADA=ON build)");
 #if defined(BASALT_PEER_ADA)
@@ -283,9 +292,13 @@ int main() {
         const std::vector<GpuCard> v = {card(0, "RTX 5090", 12, kOursMinor, 1792, 32), card(1, "A100-PCIE-40GB", 8, 0, 1555, 40)};
         CHECK_STR(pick("1,0", v, "peer").error, "gpu 1,0: GPU 1 (A100-PCIE-40GB) is sm_80; the main card must be " + kOurs);
         CHECK_STR(pick("1", v).error, "gpu 1: GPU 1 (A100-PCIE-40GB) is sm_80; the main card must be " + kOurs);
+#if defined(BASALT_PEER_AMPERE)
+        CHECK_STR(cards(pick("0,1", v, "split")), "0,1");
+#else
         CHECK_STR(pick("0,1", v, "split").error,
                   "gpu-mode split: GPU 1 (A100-PCIE-40GB) is sm_80; split and tensor run on " + kOurs +
                       " cards (peer takes sm_80 in a -DPEER_AMPERE=ON build)");
+#endif
 #if defined(BASALT_PEER_AMPERE)
         CHECK_STR(cards(pick("0,1", v, "peer")), "0,1");
         CHECK_STR(cards(pick("all", v, "peer")), "0,1");
@@ -295,6 +308,33 @@ int main() {
         CHECK_STR(pick("all", v, "peer").error,
                   "gpu-mode peer: GPU 1 (A100-PCIE-40GB) is sm_80; peer takes sm_80 in a -DPEER_AMPERE=ON build");
 #endif
+    }
+    // A split over an older card (the production pair: a 5060 Ti main card, a 3070 Ti, a 2080 SUPER): only a model with
+    // split_older runs its layers there; the others name the card and, when they lend experts to it, peer mode
+    {
+        const std::vector<GpuCard> v = {card(0, "RTX 5060 Ti", 12, kOursMinor, 448, 16), card(1, "RTX 3070 Ti", 8, 6, 608, 8),
+                                        card(2, "RTX 2080 SUPER", 7, 5, 496, 8)};
+        const GpuModes glimmer{0, 8, 0, false, true, true}, dense{2, 8, 0}, moe{4, 8, 0, true};
+#if defined(BASALT_PEER_AMPERE)
+        const GpuChoice two = pick("0,1", v, "split");
+        CHECK_STR(two.error, "");
+        CHECK_STR(check_gpu_modes(two, "Muse-Glimmer-1.5", glimmer, v), "");
+        CHECK_STR(check_gpu_modes(two, "Qwen3.8-27B", dense, v), "gpu-mode split: GPU 1 (RTX 3070 Ti) is sm_86; Qwen3.8-27B runs split on " + kOurs + " cards");
+        CHECK_STR(check_gpu_modes(two, "Qwen4-35B-A3B", moe, v),
+                  "gpu-mode split: GPU 1 (RTX 3070 Ti) is sm_86; Qwen4-35B-A3B runs split on " + kOurs + " cards (gpu-mode peer takes it)");
+        // tensor still takes this capability only
+        CHECK_STR(pick("0,1", v, "tensor").error,
+                  "gpu-mode tensor: GPU 1 (RTX 3070 Ti) is sm_86; split and tensor run on " + kOurs + " cards (peer takes sm_86 in a -DPEER_AMPERE=ON build)");
+#else
+        CHECK_STR(pick("0,1", v, "split").error,
+                  "gpu-mode split: GPU 1 (RTX 3070 Ti) is sm_86; split and tensor run on " + kOurs + " cards (peer takes sm_86 in a -DPEER_AMPERE=ON build)");
+#endif
+        // the older card is never the main card
+        CHECK_STR(pick("1,0", v, "split").error, "gpu 1,0: GPU 1 (RTX 3070 Ti) is sm_86; the main card must be " + kOurs);
+        // two Blackwell cards: split_older changes nothing
+        const std::vector<GpuCard> bw = {card(0, "RTX 5060 Ti", 12, kOursMinor, 448, 16), card(1, "RTX 5060 Ti", 12, kOursMinor, 448, 16)};
+        CHECK_STR(check_gpu_modes(pick("0,1", bw, "split"), "Qwen3.8-27B", dense, bw), "");
+        CHECK_STR(check_gpu_modes(pick("0,1", bw, "split"), "Muse-Glimmer-1.5", glimmer, bw), "");
     }
     // A laptop's own card beside a desktop card in an enclosure: the order is the user's, and unset is GPU 0 alone.
     {
