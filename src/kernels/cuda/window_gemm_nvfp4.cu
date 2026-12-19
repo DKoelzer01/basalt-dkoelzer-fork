@@ -40,4 +40,22 @@ const Kernel& nvfp4_swiglu_wide(int nt) {
     return nt > 4 ? k8 : nt > 2 ? k4 : nt > 1 ? k2 : k1;
 }
 
+// An older card's windows (a peer architecture: no tensor copies): the same blocks, warps and tiles as the wide kernels
+// above, their stages staged by cp.async, so every column's sums are the same sums in the same order
+const Kernel& nvfp4_wide_peer(int nt) {
+    static const Kernel k1 = make_kernel<F, RS_W, 1, CH, ST, 1, MW_W, 1, false>(),
+                        k2 = make_kernel<F, RS_W, 1, CH, ST, 2, MW_W, 1, false>(),
+                        k4 = make_kernel<F, RS_W, 1, CH, ST, 2, MW_W, 2, false>(),
+                        k8 = make_kernel<F, RS_W, 1, CH, ST, 4, MW_W, 2, false>();
+    return nt > 4 ? k8 : nt > 2 ? k4 : nt > 1 ? k2 : k1;
+}
+
+const Kernel& nvfp4_swiglu_wide_peer(int nt) {
+    static const Kernel k1 = make_kernel<F, RS_WG, 2, CH, ST, 1, MW_W, 1, false>(),
+                        k2 = make_kernel<F, RS_WG, 2, CH, ST, 2, MW_W, 1, false>(),
+                        k4 = make_kernel<F, RS_WG, 2, CH, ST, 2, MW_W, 2, false>(),
+                        k8 = make_kernel<F, RS_WG, 2, CH, ST, 4, MW_W, 2, false>();
+    return nt > 4 ? k8 : nt > 2 ? k4 : nt > 1 ? k2 : k1;
+}
+
 }  // namespace basalt::kernels::wgemm::detail

@@ -179,6 +179,20 @@ add_executable(window_gemm_two_gpu tests/kernels/window_gemm_two_gpu.cpp)
 target_link_libraries(window_gemm_two_gpu PRIVATE window_gemm kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME window_gemm_two_gpu COMMAND window_gemm_two_gpu)
 set_tests_properties(window_gemm_two_gpu PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+# the older cards' twins of the NVFP4 window kernels (cp.async stages, software code conversions) on one card, bit for bit
+basalt_gpu_test(NAME window_gemm_peer_twin COMMAND window_gemm_two_gpu --twin)
+set_tests_properties(window_gemm_peer_twin PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+# the software E2M1 / E4M3 conversions an older card's kernels take, every input, against the host's values and (on the
+# main card) the instructions
+add_executable(narrow_bf16_sw_parity tests/kernels/narrow_bf16_sw_parity.cu)
+set_target_properties(narrow_bf16_sw_parity PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
+if(BASALT_PEER_ARCH_FLAGS)
+  target_compile_options(narrow_bf16_sw_parity PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:${BASALT_PEER_ARCH_FLAGS}>)
+endif()
+target_include_directories(narrow_bf16_sw_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(narrow_bf16_sw_parity PRIVATE ${_gpu_runtime_target})
+basalt_gpu_test(NAME narrow_bf16_sw_parity COMMAND narrow_bf16_sw_parity)
+set_tests_properties(narrow_bf16_sw_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 # the FP8 and FP4 codes as bf16x2 (narrow_bf16.cuh): the direct cvt (CUDA 13.2+) and the f16 route, every input
 add_executable(narrow_bf16_parity tests/kernels/narrow_bf16_parity.cu)
 set_target_properties(narrow_bf16_parity PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})

@@ -235,6 +235,12 @@ add_library(window_gemm STATIC src/kernels/cuda/window_gemm.cu src/kernels/cuda/
 set_target_properties(window_gemm PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
 target_include_directories(window_gemm PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(window_gemm PUBLIC core ${_gpu_runtime_target})
+# an older card of a layer split (GpuModes::split_older) runs its layers' windows on these kernels too: their cp.async
+# twins and the software code conversions (narrow_bf16.cuh) build for the peer architectures
+if(BASALT_PEER_ARCH_FLAGS)
+  set_property(SOURCE src/kernels/cuda/window_gemm.cu src/kernels/cuda/window_gemm_f8.cu src/kernels/cuda/window_gemm_nvfp4.cu
+               APPEND PROPERTY COMPILE_OPTIONS ${BASALT_PEER_ARCH_FLAGS})
+endif()
 add_library(prefill_fp4 STATIC src/prefill/moe_fp4.cu src/prefill/fp4_dense.cu)
 set_target_properties(prefill_fp4 PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
 target_include_directories(prefill_fp4 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)

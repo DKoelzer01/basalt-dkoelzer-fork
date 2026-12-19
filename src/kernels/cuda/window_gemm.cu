@@ -17,6 +17,7 @@
 #include <tuple>
 #include <utility>
 
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/log.hpp"
 
 namespace basalt::kernels::wgemm {
@@ -221,13 +222,17 @@ struct Plan {
 };
 
 std::atomic<int> plan_dev{-1};   // plan_device
+std::atomic<bool> force_peer{false};   // force_peer_kernels
 
-// the SM count of the device that plans (plan_device's, else the current one)
-int sm_count() {
+int current_device() {
+    int dev = 0;
+    cudaGetDevice(&dev);
+    return dev;
+}
+
+int sm_count_of(int dev) {
     static std::mutex mu;
     static std::map<int, int> known;
-    int dev = plan_dev.load(std::memory_order_relaxed);
-    if (dev < 0) cudaGetDevice(&dev);
     std::lock_guard<std::mutex> lock(mu);
     const auto it = known.find(dev);
     if (it != known.end()) return it->second;
@@ -236,27 +241,58 @@ int sm_count() {
     return known[dev] = v > 0 ? v : 1;
 }
 
+// the SM count of the device that plans (plan_device's, else the current one)
+int sm_count() {
+    const int dev = plan_dev.load(std::memory_order_relaxed);
+    return sm_count_of(dev < 0 ? current_device() : dev);
+}
+
+// Whether the current device is an older card (a peer architecture, not this build's capability): it runs the NVFP4
+// windows on the kernels without tensor copies (nvfp4_wide_peer), the same sums.
+bool peer_here() {
+    if (force_peer.load(std::memory_order_relaxed)) return true;
+    static std::mutex mu;
+    static std::map<int, bool> known;
+    const int dev = current_device();
+    std::lock_guard<std::mutex> lock(mu);
+    const auto it = known.find(dev);
+    if (it != known.end()) return it->second;
+    int major = 0, minor = 0;
+    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+    cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+    return known[dev] = major != 0 && !core::cuda_cc_is_ours(major, minor);
+}
+
+// blocks of k a device holds per SM (read on that device, the current one, after raising the kernel's smem allowance
+// there), cached per device and kernel
+std::mutex per_sm_mu;
+std::map<std::pair<int, const void*>, int> per_sm_known;
+int per_sm_here(const Kernel& k) {
+    const int dev = current_device();
+    std::lock_guard<std::mutex> lock(per_sm_mu);
+    const auto it = per_sm_known.find({dev, k.entry()});
+    if (it != per_sm_known.end()) return it->second;
+    int per_sm = 0;
+    cudaFuncSetAttribute(k.entry(), cudaFuncAttributeMaxDynamicSharedMemorySize, k.smem);
+    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, k.entry(), k.threads, k.smem);
+    check("window gemm: occupancy");
+    return per_sm_known[{dev, k.entry()}] = std::max(1, per_sm);
+}
+
 // blocks of k that fit on the planning device at once: its blocks per SM (the same on every card of the architecture,
 // read on the current one after raising the kernel's smem allowance there) times the planning device's SMs
-int resident(const Kernel& k) {
-    static std::mutex mu;
-    static std::map<std::pair<int, const void*>, int> known;   // per device and kernel: blocks per SM
-    int dev = 0;
-    cudaGetDevice(&dev);
-    int per_sm = 0;
-    {
-        std::lock_guard<std::mutex> lock(mu);
-        const auto it = known.find({dev, k.entry()});
-        if (it != known.end()) {
-            per_sm = it->second;
-        } else {
-            cudaFuncSetAttribute(k.entry(), cudaFuncAttributeMaxDynamicSharedMemorySize, k.smem);
-            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, k.entry(), k.threads, k.smem);
-            check("window gemm: occupancy");
-            per_sm = known[{dev, k.entry()}] = std::max(1, per_sm);
-        }
+int resident(const Kernel& k) { return per_sm_here(k) * sm_count(); }
+
+// The same for a call's plan (its slices, so its rounding): planned by another card (plan_device), that card's blocks
+// per SM as plan_device read them there, so an older card plans exactly as the main card does; else resident().
+int plan_resident(const Kernel& k) {
+    const int pd = plan_dev.load(std::memory_order_relaxed);
+    if (pd >= 0 && pd != current_device()) {
+        std::lock_guard<std::mutex> lock(per_sm_mu);
+        const auto it = per_sm_known.find({pd, k.entry()});
+        if (it != per_sm_known.end()) return it->second * sm_count_of(pd);
     }
-    return per_sm * sm_count();
+    return resident(k);
 }
 
 // An F8 call's warps per block (its K slices), from its shapes alone: more slices when its 16-row tiles are few
@@ -304,7 +340,7 @@ Plan plan_for(const Call& c, int groups = 1) {
         p.grid = p.tiles;
         return p;
     }
-    const int64_t R = resident(*p.k);
+    const int64_t R = plan_resident(*p.k);
     const int cb = c.fmt == Format::Q8 ? p.k->ch : c.fmt == Format::Bf16 ? 2 * p.k->ch : p.k->ch / 2;   // weight bytes per row per chunk
     const double sums = 1.0 + 64.0 / cb;   // an item's fixed cost in chunks: its pipeline turn and its slice's sums
     if (groups > 1) {   // one group's slices: a row's sums do not depend on the rows beside it
@@ -436,7 +472,26 @@ void norm_pack(const uint16_t* x, const float* w, float eps, int64_t K, int T, v
     check("window gemm: norm_pack");
 }
 
-void plan_device(int device) { plan_dev.store(device, std::memory_order_relaxed); }
+void plan_device(int device) {
+    plan_dev.store(device, std::memory_order_relaxed);
+    if (device < 0) return;
+    // the planning kernels' blocks per SM on that card, read there now (not while another card's graph is captured), for
+    // plan_resident on the cards it plans for
+    const int cur = current_device();
+    if (cur != device) cudaSetDevice(device);
+    Call c{};
+    for (const Format f : {Format::Nvfp4, Format::Bf16, Format::Q8}) {
+        c.fmt = f;
+        c.epi = Epilogue::Store;
+        per_sm_here(kernel_for(c, 1));
+    }
+    c.fmt = Format::Nvfp4;
+    c.epi = Epilogue::SwiGLU;
+    per_sm_here(kernel_for(c, 1));
+    if (cur != device) cudaSetDevice(cur);
+}
+
+void force_peer_kernels(bool on) { force_peer.store(on, std::memory_order_relaxed); }
 
 void workspace_need(const Call& c, std::size_t& partial_floats, std::size_t& tickets) {
     const Plan p = plan_for(c);
@@ -472,10 +527,13 @@ void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stre
     if (p.ks > 1 && ((size_t) groups * p.ks * kRows * pr > ws.partial_floats || (size_t) groups * p.tiles > ws.tickets_n))
         refuse("workspace too small", c);
     const int nt = T > 32 ? 8 : T > 16 ? 4 : T > 8 ? 2 : 1;   // 8-column tiles; a row's sums are the same in any
-    // an NVFP4 window runs the wide blocks over the plan's slices (the same sums), its tiles their rows'
-    const bool wide = c.fmt == Format::Nvfp4;
-    const Kernel& k = !wide ? kernel_for(c, nt) : c.epi == Epilogue::SwiGLU ? detail::nvfp4_swiglu_wide(nt) : detail::nvfp4_wide(nt);
-    const int64_t R = resident(k);   // (also its smem allowance)
+    // an NVFP4 window runs the wide blocks over the plan's slices (the same sums), its tiles their rows'; an older card
+    // their cp.async twins, a wave of its own SMs (the grid sets no sums)
+    const bool wide = c.fmt == Format::Nvfp4, peer = wide && peer_here();
+    const Kernel& k = !wide ? kernel_for(c, nt)
+                      : c.epi == Epilogue::SwiGLU ? (peer ? detail::nvfp4_swiglu_wide_peer(nt) : detail::nvfp4_swiglu_wide(nt))
+                                                  : (peer ? detail::nvfp4_wide_peer(nt) : detail::nvfp4_wide(nt));
+    const int64_t R = peer ? (int64_t) per_sm_here(k) * sm_count_of(current_device()) : resident(k);   // (also its smem allowance)
     int tiles = p.tiles, grid = p.grid;
     if (wide) {
         tiles = 0;

@@ -17,6 +17,9 @@ const Kernel& nvfp4_swiglu();
 /// NVFP4 windows at every width: more rows a warp, the slices planned with nvfp4 / nvfp4_swiglu.
 const Kernel& nvfp4_wide(int nt);
 const Kernel& nvfp4_swiglu_wide(int nt);
+/// The same windows on an older card (a peer architecture): cp.async stages in place of tensor copies, the same sums.
+const Kernel& nvfp4_wide_peer(int nt);
+const Kernel& nvfp4_swiglu_wide_peer(int nt);
 
 template <int F, int RS, int NM, int CH, int ST, int NT, int MW, int CS = 1, bool TM = false> Kernel make_kernel() {
     using C = Cfg<F, RS, NM, CH, ST>;
