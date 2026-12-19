@@ -4,6 +4,7 @@
 #include "models/museglimmer/model.hpp"
 
 #include "basalt/core/card_link.hpp"
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/core/device.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/kv_floor.hpp"
@@ -15,6 +16,8 @@
 #include "basalt/model/memory_plan.hpp"
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/program/flag_rules.hpp"
+
+#include <cuda_runtime.h>
 
 #include <algorithm>
 #include <cstdlib>
@@ -44,7 +47,9 @@ model::SplitSpec split_spec_of(const Pack& pack, int64_t context, KvType kv, con
         s.layer[(size_t) l] += 2 * (uint64_t) kv_cell_bytes(layer_kv(kv, ring), g.n_kv, g.hd) * (ring ? (uint64_t) ring_cells(g) : (uint64_t) context);
     }
     for (size_t i = 0; i < cards.cards.size(); ++i) {
-        s.fixed.push_back(card_fixed + (i == 0 ? main_fixed : 0));
+        const program::GpuCard& info = cards.cards[i].info;
+        const bool older = i > 0 && info.cc_major != 0 && !core::cuda_cc_is_ours(info.cc_major, info.cc_minor);
+        s.fixed.push_back(card_fixed + (i == 0 ? main_fixed : 0) + (older ? older_card_extra(g) : 0));
         const uint64_t keep = kSplitMargin + (i == 0 ? reserve : 0);
         const uint64_t free = cards.cards[i].free;
         s.room.push_back(free > keep ? free - keep : 0);
@@ -98,6 +103,13 @@ bool MuseGlimmerModel::split_place(const model::SplitCut& cut, const std::vector
     cut_.first = cut.first;
     cut_.devices = devices;
     cut_.n_layers = pack_.geo.n_layers;
+    cut_.older.assign(devices.size(), 0);
+    for (size_t c = 1; c < devices.size(); ++c) {   // an older card (GpuModes::split_older): its own kernels, the main card's plan
+        int major = 0, minor = 0;
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, devices[c]);
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, devices[c]);
+        cut_.older[c] = major != 0 && !core::cuda_cc_is_ours(major, minor);
+    }
     // every card divides its products' work as the main card does, so a row's bits are the main card's (the window
     // products' K slices, any kernel planned by the SM count)
     kernels::wgemm::plan_device(devices[0]);
@@ -140,7 +152,8 @@ model::Result MuseGlimmerModel::split_fit(int64_t want, uint64_t vision_extra) {
             if (device_of(k) == device_of(c)) taken += floor_shapes_[(size_t) k].plan.conv(want) + (k == 0 ? shared_bytes(g, want, kv_, n_sess) : later_card_bytes(g, n_sess));
         core::KvFloorShape shape = kv_floor_shape(pack_, kv_, want, n_sess, has_drafter(), gran, cut_.begin(c), cut_.end(c), c == 0);
         shape.label = "CUDA" + std::to_string(device_of(c));
-        const uint64_t own = c == 0 ? shared_bytes(g, want, kv_, n_sess) + kSessionOwn : later_card_bytes(g, n_sess) + kCardSlack;
+        const uint64_t own = c == 0 ? shared_bytes(g, want, kv_, n_sess) + kSessionOwn
+                                    : later_card_bytes(g, n_sess) + kCardSlack + (cut_.older_card(c) ? older_card_extra(g) : 0);
         const uint64_t need = own + spare + shape.plan.conv(want) + taken;
         if (need > free_b) {
             const std::string& label = flags_.gpus.cards[(size_t) c].label;

@@ -3,6 +3,9 @@
 // reserve and margin, the cut model::split_cut takes from them, and which card runs a layer.
 #include "models/museglimmer/split.hpp"
 
+#include "basalt/core/cuda_cc.hpp"
+#include "models/museglimmer/model.hpp"
+
 #include <cstdio>
 
 using namespace basalt::models::museglimmer;
@@ -54,5 +57,20 @@ int main() {
     CardCut one;
     one.n_layers = 4;
     check(!one.split() && one.card_of(3) == 0 && one.end(0) == 4, "one card runs every layer");
+    // an older second card (a 3070 Ti, sm_86, beside the main card; GpuModes::split_older): its fixed part takes its prompt
+    // chunk's A16 buffers too (older_card_extra), the main card's does not
+    basalt::model::GpuCards o = c;
+    o.cards[0].info.cc_major = basalt::core::kCudaCCMajor, o.cards[0].info.cc_minor = basalt::core::kCudaCCMinor;
+    o.cards[1].info.cc_major = 8, o.cards[1].info.cc_minor = 6;
+    const basalt::model::SplitSpec so = split_spec_of(p, 4096, KvType::F16, o, 3000, 200, kSplitMargin);
+    const uint64_t extra = older_card_extra(p.geo);
+    check(extra >= (32ull << 20), "an older card's A16 buffers: a block of a matrix's rows (32 MiB) at least");
+    check(so.fixed[0] == 3200 && so.fixed[1] == 200 + extra, "the older card's fixed part takes them, the main card's not");
+    check(so.layer == s.layer && so.room == s.room, "the layers' bytes and the rooms are the same");
+    CardCut oc = cut;
+    oc.older = {0, 1};
+    check(!oc.older_card(0) && oc.older_card(1) && oc.older_device(1) && !oc.older_device(0) && oc.any_older(),
+          "which cards are older, by card and by device");
+    check(!cut.older_card(1) && !cut.any_older(), "a cut of the build's own cards has none");
     return fail ? 1 : 0;
 }

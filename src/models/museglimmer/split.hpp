@@ -23,6 +23,9 @@ constexpr int kSplitCards = 8;
 struct CardCut {
     std::vector<int> first{0};
     std::vector<int> devices{0};
+    /// per card: an older card (a peer architecture of a -DPEER_AMPERE / -DPEER_ADA build, GpuModes::split_older): its
+    /// layers' windows run the cp.async twins of the products (window_gemm), its prompt chunks A16 (PromptPath::forward_a16)
+    std::vector<uint8_t> older{0};
     int n_layers = 0;
     int cards() const { return (int) first.size(); }
     bool split() const { return cards() > 1; }
@@ -30,6 +33,17 @@ struct CardCut {
     int end(int card) const { return card + 1 < cards() ? first[(size_t) card + 1] : n_layers; }
     int card_of(int l) const;
     int device_of(int card) const { return devices[(size_t) card]; }
+    bool older_card(int card) const { return (size_t) card < older.size() && older[(size_t) card]; }
+    bool older_device(int dev) const {
+        for (int c = 0; c < cards(); ++c)
+            if (devices[(size_t) c] == dev) return older_card(c);
+        return false;
+    }
+    bool any_older() const {
+        for (int c = 1; c < cards(); ++c)
+            if (older_card(c)) return true;
+        return false;
+    }
 };
 
 /// What a split divides (model::SplitSpec) for `cards`: per layer its pack bytes (every blk.N tensor) plus its cells at

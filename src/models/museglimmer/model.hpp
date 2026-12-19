@@ -188,6 +188,8 @@ core::KvFloorShape kv_floor_shape(const Pack& pack, KvType kv, int64_t context, 
 /// [split] A later card's device bytes beside its layers and pool: its forward scratch (no head) and its prompt path's
 /// buffers (session.cpp).
 uint64_t later_card_bytes(const Geometry& g, int sessions);
+/// What an older card of a split (CardCut::older) holds beyond later_card_bytes: its prompt chunk's A16 buffers.
+uint64_t older_card_extra(const Geometry& g);
 /// The drafter's weights on the main card when it runs: its BF16 vectors as fp32, the rest as stored (model.cpp).
 uint64_t drafter_card_bytes(const Pack& pack);
 /// The split-K workspace of the decode window's products (floats of partial sums, tickets).

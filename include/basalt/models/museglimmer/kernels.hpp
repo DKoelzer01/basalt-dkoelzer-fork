@@ -216,4 +216,13 @@ void ffn_end(const FfnEnd& f, int rows, int width, void* stream);
 /// into the logits (`n` apart).
 void softcap_rows(const float* in, int64_t ld_in, int rows, int64_t n, float mult, float cap, float* out, void* stream);
 
+// ---- an older card's prompt chunk (a peer architecture of a layer split: A16 products on cuBLAS, prompt.cpp) -----------
+
+/// Rows r0 .. r0 + n - 1 (r0 a multiple of 128) of an NVFP4_PLANES matrix of rows x K as bf16 [n][K]: each code times its
+/// UE4M3 group scale, exact (the FP32 tensor scale left to the product).
+void planes_bf16_rows(const uint8_t* w, int64_t rows, int64_t K, int64_t r0, int64_t n, uint16_t* out, void* stream);
+/// h[t * ld_h + c] = bf16(silu(g[t][c]) * u[t][c]) for t < rows, c < width (g and u [rows][width], scaled): the decode
+/// window's SwiGLU epilogue.
+void swiglu_pack(const float* g, const float* u, int rows, int64_t width, uint16_t* h, int64_t ld_h, void* stream);
+
 }  // namespace basalt::models::museglimmer

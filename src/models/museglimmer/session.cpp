@@ -78,6 +78,10 @@ uint64_t attach_bytes(const Pack& pack, int64_t, KvType, int sessions) {
     return sum;
 }
 
+uint64_t older_card_extra(const Geometry& g) {
+    return core::cuda_malloc_bytes(PromptPath::bytes(g, true)) - core::cuda_malloc_bytes(PromptPath::bytes(g));
+}
+
 uint64_t later_card_bytes(const Geometry& g, int sessions) {
     uint64_t sum = 0;
     alignas(16) static uint8_t mark[16];

@@ -6,6 +6,7 @@
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/pdl.hpp"
 
+#include <cuda_bf16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
@@ -255,7 +256,49 @@ __global__ void softcap_kernel(const float* __restrict__ in, int64_t ld_in, int6
         out[r * n + i] = cap * tanhf(in[r * ld_in + i] * mult * inv);
 }
 
+// [older card] rows r0 .. r0 + n - 1 of an NVFP4_PLANES matrix (rows x K) as bf16 [n][K]: each code times its UE4M3 group
+// scale, exact in bf16 (no tensor scale). A thread a code byte: two values.
+__global__ void planes_bf16_kernel(const uint8_t* __restrict__ w, int64_t rows, int64_t K, int64_t r0, int64_t n, uint32_t* __restrict__ out) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x, half = K / 2;
+    if (i >= n * half) return;
+    const int64_t r = r0 + i / half, b = i - (i / half) * half;
+    const uint8_t code = w[r * half + b];
+    const uint8_t sc = w[bk::nvfp4p::scale_offset(rows, K) + (size_t) bk::nvfp4p::scale_index(r, (2 * b) / 16, K)];
+    __nv_fp8_e4m3 sv;
+    *reinterpret_cast<uint8_t*>(&sv) = sc;
+    const float s = (float) sv;
+    const __nv_bfloat162 h = __floats2bfloat162_rn(e2m1(code & 15) * s, e2m1(code >> 4) * s);
+    out[i] = *reinterpret_cast<const uint32_t*>(&h);
+}
+
+// [older card] h[t][c] (row t at h + t * ld_h) = bf16(silu(g) * u) for g, u of [T][width] (already scaled): the decode
+// window's SwiGLU epilogue (window_gemm.cuh) on a prompt chunk's rows
+__global__ void swiglu_pack_kernel(const float* __restrict__ g, const float* __restrict__ u, int64_t width, int64_t n,
+                                   uint16_t* __restrict__ h, int64_t ld_h) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int64_t t = i / width, c = i - t * width;
+    const float gv = g[i], uv = u[i];
+    const float hv = gv / (1.0f + expf(-gv)) * uv;
+    h[t * ld_h + c] = __bfloat16_as_ushort(__float2bfloat16_rn(hv));
+}
+
 }  // namespace
+
+void planes_bf16_rows(const uint8_t* w, int64_t rows, int64_t K, int64_t r0, int64_t n, uint16_t* out, void* stream) {
+    if (n <= 0) return;
+    if (r0 % 128 != 0 || r0 + n > rows || K % 64 != 0) throw std::invalid_argument("museglimmer planes_bf16_rows: rows or K");
+    const int64_t m = n * (K / 2);
+    planes_bf16_kernel<<<(unsigned) ((m + 255) / 256), 256, 0, (cudaStream_t) stream>>>(w, rows, K, r0, n, reinterpret_cast<uint32_t*>(out));
+    check("planes_bf16_rows");
+}
+
+void swiglu_pack(const float* g, const float* u, int rows, int64_t width, uint16_t* h, int64_t ld_h, void* stream) {
+    if (rows <= 0) return;
+    const int64_t n = (int64_t) rows * width;
+    swiglu_pack_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(g, u, width, n, h, ld_h);
+    check("swiglu_pack");
+}
 
 void embed_rows(const uint8_t* table, const float* scale, int64_t n_rows, const int32_t* tokens, int rows, int width, float eps,
                 float* out, void* stream, bool norm) {
