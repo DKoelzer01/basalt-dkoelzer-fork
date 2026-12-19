@@ -186,8 +186,8 @@ set_tests_properties(window_gemm_peer_twin PROPERTIES SKIP_RETURN_CODE 77 TIMEOU
 # main card) the instructions
 add_executable(narrow_bf16_sw_parity tests/kernels/narrow_bf16_sw_parity.cu)
 set_target_properties(narrow_bf16_sw_parity PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
-if(BASALT_PEER_ARCH_FLAGS)
-  target_compile_options(narrow_bf16_sw_parity PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:${BASALT_PEER_ARCH_FLAGS}>)
+if(BASALT_SPLIT_OLDER_ARCH_FLAGS)
+  target_compile_options(narrow_bf16_sw_parity PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:${BASALT_SPLIT_OLDER_ARCH_FLAGS}>)
 endif()
 target_include_directories(narrow_bf16_sw_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(narrow_bf16_sw_parity PRIVATE ${_gpu_runtime_target})

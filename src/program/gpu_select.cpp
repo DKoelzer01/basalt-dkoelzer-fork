@@ -352,6 +352,15 @@ std::string check_gpu_modes(const GpuChoice& c, const std::string& model, const 
             return "gpu-mode split: " + gpu_label(visible, k) + " is " + arch_name(visible[(size_t) k]) + "; " + model + " runs split on " +
                    core::cuda_cc_name() + " cards" + (m.peer > 0 && m.peer_ada ? " (gpu-mode peer takes it)" : "");
     }
+    // ... and only from the capability its kernels are built for
+    for (size_t i = 1; c.mode == GpuMode::Split && m.split_older && i < c.cards.size(); ++i) {
+        const int k = c.cards[i];
+        if (k < 0 || (size_t) k >= visible.size() || visible[(size_t) k].cc_major == 0) continue;
+        const GpuCard& g = visible[(size_t) k];
+        if (!core::cuda_cc_is_ours(g.cc_major, g.cc_minor) && g.cc_major * 10 + g.cc_minor < m.split_older_min)
+            return "gpu-mode split: " + gpu_label(visible, k) + " is " + arch_name(g) + "; " + model + " runs an older card of a split from sm_" +
+                   std::to_string(m.split_older_min) + (m.peer > 0 && m.peer_ada ? " (gpu-mode peer takes it)" : "");
+    }
     return {};
 }
 

@@ -331,6 +331,20 @@ int main() {
 #endif
         // the older card is never the main card
         CHECK_STR(pick("1,0", v, "split").error, "gpu 1,0: GPU 1 (RTX 3070 Ti) is sm_86; the main card must be " + kOurs);
+        // below split_older_min (80): a card the build has peer code for (sm_75 in a -DPEER_TURING=ON build) is refused
+        {
+            GpuChoice t;
+            t.mode = GpuMode::Split;
+            t.cards = {0, 2};
+            CHECK_STR(check_gpu_modes(t, "Muse-Glimmer-1.5", glimmer, v),
+                      "gpu-mode split: GPU 2 (RTX 2080 SUPER) is sm_75; Muse-Glimmer-1.5 runs an older card of a split from sm_80");
+            t.cards = {0, 1, 2};
+            CHECK_STR(check_gpu_modes(t, "Muse-Glimmer-1.5", glimmer, v),
+                      "gpu-mode split: GPU 2 (RTX 2080 SUPER) is sm_75; Muse-Glimmer-1.5 runs an older card of a split from sm_80");
+            GpuModes turing = glimmer;
+            turing.split_older_min = 75;
+            CHECK_STR(check_gpu_modes(t, "Muse-Glimmer-1.5", turing, v), "");
+        }
         // two Blackwell cards: split_older changes nothing
         const std::vector<GpuCard> bw = {card(0, "RTX 5060 Ti", 12, kOursMinor, 448, 16), card(1, "RTX 5060 Ti", 12, kOursMinor, 448, 16)};
         CHECK_STR(check_gpu_modes(pick("0,1", bw, "split"), "Qwen3.8-27B", dense, bw), "");
