@@ -219,6 +219,13 @@ if(BASALT_SPLIT_OLDER_ARCH_FLAGS AND BASALT_MODEL_MUSEGLIMMER)
       src/models/museglimmer/kernels/attn_prompt.cu
       src/models/museglimmer/kernels/glue.cu
       APPEND PROPERTY COMPILE_OPTIONS ${BASALT_SPLIT_OLDER_ARCH_FLAGS})
+  # their parity tests run on the older card too: the tests' own reference kernels need its code (without it the first
+  # reference launch fails and the next check reports "no kernel image" against the kernel under test)
+  if(BUILD_TESTING)
+    set_property(SOURCE
+        tests/models/museglimmer/glue_parity.cu
+        APPEND PROPERTY COMPILE_OPTIONS ${BASALT_SPLIT_OLDER_ARCH_FLAGS})
+  endif()
 endif()
 
 # ---- engine -----------------------------------------------------
