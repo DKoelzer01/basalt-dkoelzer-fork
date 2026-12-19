@@ -105,6 +105,15 @@ room for at the context and the later cards the rest, so a model that nearly fit
 `--kv` ([several GPUs](../architecture/multi-gpu.md)). Uses: a context whose cells do not fit one card (1,048,576 positions
 with fp16 cells), or two 16 GB cards for the pack.
 
+A later card may be an older one the build has peer code for (sm_89 with `-DPEER_ADA=ON`, sm_86 or sm_80 with
+`-DPEER_AMPERE=ON`; fork branch `p/dense-peer-split`), such as an RTX 3070 Ti beside an RTX 5060 Ti. The layers are then
+divided by free VRAM rather than main card first. The older card runs its decode windows on cp.async twins of the main card's
+kernels, planned with the main card's SM count and with exact software conversions of the FP4 and FP8 codes, so its rows are
+meant to have the main card's bits (window_gemm_two_gpu checks this on the two cards). Prompt chunks there run A16, not W4A4:
+each layer's weights are decoded to bf16 a block of rows at a time for cuBLAS. This changes the prompt's rounding (upstream's
+quality suite puts the A16 prompt closer to BF16 than W4A4: KLD 0.0534 vs 0.0612). Each older card also holds a 32 MiB
+weight block and its chunk's bf16 rows. An sm_75 card (`-DPEER_TURING=ON`) is refused for the split.
+
 ## Chat
 
 The dialect (`serve/models/museglimmer.py`) renders the checkpoint's template, its `Current date` line included. A reply
@@ -153,3 +162,4 @@ five, prose about one in eight. From 8 requests on the drafter adds little: the 
 ## Not supported
 
 - `--gpu-mode peer`: a dense model has no experts to lend; it runs split.
+- An sm_75 (Turing) card in a split: its kernels need bf16 tensor cores and cp.async (sm_80); it is refused.
