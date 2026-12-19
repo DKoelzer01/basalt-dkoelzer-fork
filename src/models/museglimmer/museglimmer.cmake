@@ -2,6 +2,8 @@
 add_library(museglimmer_kernels STATIC src/models/museglimmer/kernels/attn.cu src/models/museglimmer/kernels/attn_mma.cu
   src/models/museglimmer/kernels/attn_prompt.cu src/models/museglimmer/kernels/glue.cu)
 target_include_directories(museglimmer_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+# (an older card of a layer split runs these four too: their peer architectures are set in core_libs.cmake, which defines
+# BASALT_PEER_ARCH_FLAGS after this file is read)
 target_link_libraries(museglimmer_kernels PUBLIC ${_gpu_runtime_target})
 add_library(model_museglimmer STATIC src/models/museglimmer/adapter.cpp src/models/museglimmer/pack.cpp src/models/museglimmer/model.cpp
   src/models/museglimmer/prompt.cpp src/models/museglimmer/session.cpp src/models/museglimmer/session_decode.cpp

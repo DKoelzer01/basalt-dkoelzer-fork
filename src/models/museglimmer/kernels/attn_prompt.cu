@@ -7,6 +7,10 @@
 // The m16n8k16 fragment use (the scores' accumulators reused as the probabilities' A fragments, keys and values through
 // ldmatrix) follows FlashAttention-2 as llama.cpp's fattn-mma-f16 lays it out (MIT). The softmax is online, in fp32,
 // base 2 (the hardware's ex2); a row's output is multiplied by sigmoid of its gate as it is stored.
+// An older card (a peer architecture of a layer split: sm_80 / sm_86 / sm_89, no tensor copies) runs the same kernel with
+// its producer warp staging the tiles by cp.async in the tensor copies' layout (the 128-byte swizzle, zeros past the
+// chunk's end), each lane's copies arriving on the stage's mbarrier (cp.async.mbarrier.arrive.noinc): the consumers' work
+// and every row's arithmetic are unchanged.
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
 #include "kv_fp4.cuh"
@@ -59,33 +63,78 @@ __device__ __forceinline__ float ex2(float x) {
     asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
     return y;
 }
+// sm_90 instructions (the tensor copies, their transaction counts, try_wait and the async proxy's fences) only in the code
+// of a card that has them; an older card's build waits with test_wait and stages by cp.async (no tensor-copy kernel runs
+// there: attn_prompt picks the cp.async producer on such a card)
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
+#define BASALT_AP_TMA 1
+#else
+#define BASALT_AP_TMA 0
+#endif
 __device__ __forceinline__ void bar_init(uint64_t* b, unsigned n) {
     asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;\n" ::"r"(su32(b)), "r"(n));
 }
+__device__ __forceinline__ void bar_init_fence() {
+#if BASALT_AP_TMA
+    asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
+#endif
+}
+__device__ __forceinline__ void fence_async() {
+#if BASALT_AP_TMA
+    asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+#endif
+}
 __device__ __forceinline__ void bar_expect(uint64_t* b, unsigned bytes) {
+#if BASALT_AP_TMA
     asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;\n" ::"r"(su32(b)), "r"(bytes) : "memory");
+#else
+    __trap();
+#endif
 }
 __device__ __forceinline__ void bar_arrive(uint64_t* b) {
     asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];\n" ::"r"(su32(b)) : "memory");
 }
 __device__ __forceinline__ void bar_wait(uint64_t* b, unsigned parity) {
+#if BASALT_AP_TMA
     asm volatile(
         "{\n .reg .pred p;\n W: mbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1;\n @!p bra W;\n}\n" ::"r"(su32(b)),
         "r"(parity)
         : "memory");
+#else
+    asm volatile(
+        "{\n .reg .pred p;\n W: mbarrier.test_wait.parity.shared::cta.b64 p, [%0], %1;\n @!p bra W;\n}\n" ::"r"(su32(b)),
+        "r"(parity)
+        : "memory");
+#endif
 }
 // a box of the map at (c0, c1, c2) into shared memory, its bytes counted on b
 __device__ __forceinline__ void tma3(void* dst, const void* map, int c0, int c1, int c2, uint64_t* b) {
+#if BASALT_AP_TMA
     asm volatile("cp.async.bulk.tensor.3d.shared::cta.global.tile.mbarrier::complete_tx::bytes"
                  " [%0], [%1, {%2, %3, %4}], [%5];\n" ::"r"(su32(dst)),
                  "l"(map), "r"(c0), "r"(c1), "r"(c2), "r"(su32(b))
                  : "memory");
+#else
+    __trap();
+#endif
 }
 __device__ __forceinline__ void tma2(void* dst, const void* map, int c0, int c1, uint64_t* b) {
+#if BASALT_AP_TMA
     asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes"
                  " [%0], [%1, {%2, %3}], [%4];\n" ::"r"(su32(dst)),
                  "l"(map), "r"(c0), "r"(c1), "r"(su32(b))
                  : "memory");
+#else
+    __trap();
+#endif
+}
+// [older card] 16 bytes from global memory, or zeros (n 0: past the chunk's end, where a tensor copy fills zeros)
+__device__ __forceinline__ void cp16z(void* dst, const void* src, unsigned n) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(su32(dst)), "l"(src), "r"(n) : "memory");
+}
+// [older card] the lane's copies issued so far arrive on b once they land (b counts one arrival a lane)
+__device__ __forceinline__ void cp_arrive(uint64_t* b) {
+    asm volatile("cp.async.mbarrier.arrive.noinc.shared.b64 [%0];\n" ::"r"(su32(b)) : "memory");
 }
 
 // A tensor map as a kernel argument (as fp4_dense.cu: the bytes at the alignment the hardware needs)
@@ -111,6 +160,7 @@ struct PromptArgs {
     float* out;
     MapArg kmap, vmap;     // [cells][n_kv][HD] of the keys, of the values (fp16: halves, box 64 x 1 x kKeys; else bytes, 128)
     MapArg ksmap, vsmap;   // int8: [cells][16] bytes from the cell's scales on (box 16 x kKeys)
+    int64_t cells;         // [older card] the cells a key may sit in (the maps' outer extent); the cells' strides are kv's
     // the blocks (blockIdx.x, kv heads alternating): the first `big` take 16 * kConsumers / G positions each from the
     // chunk's end down, the rest `small` positions each from row `split` down (shape(), so the last wave is not a few
     // full blocks on a card otherwise idle)
@@ -135,7 +185,8 @@ struct Cfg {
     static constexpr size_t smem() { return (size_t) kBarAt + (2 * kStages + kRawStages) * 8; }   // then the barriers
 };
 
-template <int KF, int kKeys, int kStages, int kRawStages>
+// TMA: the tiles come by tensor copies (this build's capability), else by the producer warp's cp.async (an older card)
+template <int KF, int kKeys, int kStages, int kRawStages, bool TMA>
 __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads, 1)
     attn_prompt_kernel(const __grid_constant__ PromptArgs a, int rows) {
     using C = Cfg<KF, kKeys, kStages, kRawStages>;
@@ -159,9 +210,10 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
     const SegKv cache = a.kv;
     const int t0 = kmin / kKeys, t1 = kmax / kKeys;
     if (tid == 0) {
-        for (int s = 0; s < kStages; ++s) bar_init(full + s, C::kDirect ? 1 : 32), bar_init(empty + s, active);
-        for (int s = 0; s < kRawStages; ++s) bar_init(rfull + s, 1);
-        asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
+        // (cp.async: a stage's copies arrive once a lane)
+        for (int s = 0; s < kStages; ++s) bar_init(full + s, C::kDirect && TMA ? 1 : 32), bar_init(empty + s, active);
+        for (int s = 0; s < kRawStages; ++s) bar_init(rfull + s, TMA ? 1 : 32);
+        bar_init_fence();
     }
     __syncthreads();
     // a tile's first cell: a block's keys span less than a ring and a ring is whole tiles, so a tile is consecutive cells;
@@ -171,7 +223,32 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
         const int c = tile * kKeys - kbase;
         return c >= cap ? c - cap : c;
     };
+    // [older card] rows c0 .. c0 + kKeys - 1 of the cache from byte `off` of each cell, `pieces` 16-byte pieces a row, piece
+    // q of row r to dst(r, q); rows past the cells as zeros
+    const auto stage_rows = [&](const void* base, int64_t cs, int64_t off, int c0, int pieces, auto dst) {
+        for (int x = lane; x < kKeys * pieces; x += 32) {
+            const int r = x / pieces, q = x - r * pieces, cell = c0 + r;
+            const bool in = cell < a.cells;
+            const uint8_t* src = static_cast<const uint8_t*>(base) + (int64_t) (in ? cell : 0) * cs + off + q * 16;
+            cp16z(dst(r, q), src, in ? 16u : 0u);
+        }
+    };
     if (wp == kConsumers && C::kDirect) {
+        if (!TMA) {   // the producer warp: tile i's rows into stage i % kStages (the tensor copies' swizzled halves)
+            for (int i = 0; t0 + i <= t1; ++i) {
+                const int s = i % kStages, c0 = cell0(t0 + i);
+                if (i >= kStages) bar_wait(empty + s, (unsigned) ((i / kStages - 1) & 1));
+                uint8_t* st = sm + s * C::kStage;
+                for (int part = 0; part < 2; ++part) {   // keys, values
+                    const void* base = part ? cache.v : cache.k;
+                    const int64_t cs = part ? cache.vcs : cache.cs;
+                    __half* t = reinterpret_cast<__half*>(st + part * kKeys * HD * 2);
+                    stage_rows(base, cs, (int64_t) h * HD * 2, c0, HD / 8, [&](int r, int q) { return t + sw<kKeys>(r, 8 * q); });
+                }
+                cp_arrive(full + s);
+            }
+            return;
+        }
         if (lane != 0) return;   // the producer: tile i into stage i % kStages once its last use is released
         for (int i = 0; t0 + i <= t1; ++i) {
             const int s = i % kStages, c0 = cell0(t0 + i);
@@ -188,6 +265,21 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
     if constexpr (!C::kDirect) if (wp == kConsumers) {   // int8, E4M3: tile i's raw rows into raw stage i % kRawStages (lane
                                                        // 0), converted into stage i % kStages by the warp
         const auto fetch = [&](int i) {
+            if (!TMA) {   // every lane: the raw rows' codes, then (int8, NVFP4) their scales, as the tensor copies lay them
+                const int r = i % kRawStages, c0 = cell0(t0 + i);
+                uint8_t* raw = sm + C::kRawAt + r * C::kRaw;
+                constexpr int P = C::kRowB / 16;
+                stage_rows(cache.k, cache.cs, (int64_t) h * C::kRowB, c0, P, [&](int rr, int q) { return raw + rr * C::kRowB + q * 16; });
+                stage_rows(cache.v, cache.vcs, (int64_t) h * C::kRowB, c0, P,
+                           [&](int rr, int q) { return raw + kKeys * C::kRowB + rr * C::kRowB + q * 16; });
+                if constexpr (KF == (int) KvType::I8 || KF == (int) KvType::N4) {
+                    const int64_t at = (int64_t) sh.n_kv * C::kRowB;   // a cell's scales after its codes
+                    stage_rows(cache.k, cache.cs, at, c0, 1, [&](int rr, int) { return raw + C::kRawCodes + rr * 16; });
+                    stage_rows(cache.v, cache.vcs, at, c0, 1, [&](int rr, int) { return raw + C::kRawCodes + kKeys * 16 + rr * 16; });
+                }
+                cp_arrive(rfull + r);
+                return;
+            }
             if (lane != 0) return;
             const int r = i % kRawStages, c0 = cell0(t0 + i);
             uint8_t* raw = sm + C::kRawAt + r * C::kRaw;
@@ -247,7 +339,7 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
             if (i >= kStages) bar_wait(empty + s, (unsigned) ((i / kStages - 1) & 1));
             convert(sm + C::kRawAt + r * C::kRaw, reinterpret_cast<__half*>(sm + s * C::kStage), lane, 32);
             bar_arrive(full + s);   // every lane: its rows written
-            asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");   // its reads of the raw stage before the refill
+            if (TMA) fence_async();   // its reads of the raw stage before the refill
             __syncwarp();
             if (t0 + i + kRawStages <= t1) fetch(i + kRawStages);
         }
@@ -350,7 +442,7 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
             qk(keys_of(s1), sn);
         }
         soft_pv(tile, sc, keys_of(s) + kKeys * HD);
-        if constexpr (C::kDirect) asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");   // reads before the refill
+        if constexpr (C::kDirect && TMA) fence_async();   // reads before the refill
         __syncwarp();
         if (lane == 0) bar_arrive(empty + s);
 #pragma unroll
@@ -422,6 +514,16 @@ int shape(PromptArgs& a, int rows, int G) {
     return big + n_kv * ((a.split + a.small - 1) / a.small);
 }
 
+// Whether the current card stages by tensor copies: this build's capability (an older card of a layer split stages by
+// cp.async)
+bool tma_here() {
+    int dev = 0, major = 0, minor = 0;
+    cudaGetDevice(&dev);
+    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+    cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+    return major * 10 + minor >= 90;
+}
+
 template <int KF, int kKeys, int kStages, int kRawStages = 0>
 void launch(PromptArgs a, int rows, int G, cudaStream_t st) {
     using C = Cfg<KF, kKeys, kStages, kRawStages>;
@@ -434,6 +536,15 @@ void launch(PromptArgs a, int rows, int G, cudaStream_t st) {
         throw std::runtime_error("museglimmer attn_prompt: a ring of part tiles (ring_cells)");
     // the cells a key may sit in: to the chunk's end (cells after it are not written yet)
     const cuuint64_t cells = (cuuint64_t) std::min<int64_t>(kv.cap, a.pos0 + rows), nkv = (cuuint64_t) a.sh.n_kv;
+    a.cells = (int64_t) cells;
+    if (!tma_here()) {   // an older card: the producer warp's cp.async from the cells themselves
+        if ((kv.cs | kv.vcs) % 16 != 0 || ((uintptr_t) kv.k | (uintptr_t) kv.v) % 16 != 0)
+            throw std::runtime_error("museglimmer attn_prompt: cells not on 16-byte boundaries");
+        const auto kernel = attn_prompt_kernel<KF, kKeys, kStages, kRawStages, false>;
+        cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) C::smem());
+        bk::launch_pdl(kernel, dim3((unsigned) shape(a, rows, G)), dim3(C::kThreads), C::smem(), st, a, rows);
+        return;
+    }
     if constexpr (C::kDirect) {
         const cuuint64_t dim[3] = {HD, nkv, cells};
         const cuuint32_t box[3] = {64, 1, kKeys};
@@ -457,7 +568,7 @@ void launch(PromptArgs a, int rows, int G, cudaStream_t st) {
         }
     }
     const dim3 grid((unsigned) shape(a, rows, G));
-    const auto kernel = attn_prompt_kernel<KF, kKeys, kStages, kRawStages>;
+    const auto kernel = attn_prompt_kernel<KF, kKeys, kStages, kRawStages, true>;
     cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) C::smem());
     bk::launch_pdl(kernel, grid, dim3(C::kThreads), C::smem(), st, a, rows);
 }
@@ -472,7 +583,7 @@ void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
     if (p.sh.hd != HD || G < 1 || p.sh.n_head % p.sh.n_kv || G > kMaxGroup || (16 * kConsumers) % G ||
         p.sh.n_kv * (HD / kKvGroup) * 2 > 16 || p.sh.n_kv * (HD / kKvGroup4) > 16)
         throw std::invalid_argument("museglimmer attn_prompt: unsupported shape");
-    PromptArgs a{p.q, p.pos0, p.gate, p.ld_gate, p.sh, p.kv, p.out, {}, {}, {}, {}, 0, 0, 0};
+    PromptArgs a{p.q, p.pos0, p.gate, p.ld_gate, p.sh, p.kv, p.out, {}, {}, {}, {}, 0, 0, 0, 0};
     const cudaStream_t st = (cudaStream_t) stream;
     constexpr int F16 = (int) KvType::F16, I8 = (int) KvType::I8, F8 = (int) KvType::F8, N4 = (int) KvType::N4;
     // tiles of 48 keys (32 from an int8 cache, its conversion the slower), as many stages as fit one block an SM
