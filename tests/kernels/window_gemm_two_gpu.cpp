@@ -1,7 +1,12 @@
 // tests/kernels/window_gemm_two_gpu.cpp - the window gemm on a second card planned as the main card (plan_device): every
 // call a decode window of Qwen3.8-27B layers makes (NVFP4 planes: the GDN and attention groups, their AddBf16 outputs, the
-// SwiGLU pair with its bf16 rows, the down product), at T = 1..16, gives the main card's bits.  The same calls planned by
-// the second card's own SM count are reported (they may round differently).  Exit 77 without two GPUs.
+// SwiGLU pair with its bf16 rows, the down product), and every one a Muse Glimmer 1.5 layer makes, at T = 1..64, gives the
+// main card's bits.  The same calls planned by the second card's own SM count are reported (they may round differently).
+// The second card may be an older one (sm_86 / sm_80 / sm_89 in a -DPEER_AMPERE / -DPEER_ADA build): it runs the cp.async
+// twins of the main card's kernels (GpuModes::split_older), and this is the check that its rows are the main card's.
+// `--only glimmer` runs Glimmer's calls alone.  Exit 77 without two GPUs.
+// `--twin`: one card, every call on its own kernels and on the older cards' twins (wg::force_peer_kernels), bit for bit:
+// on the main card this checks the twins' staging and code conversions against the tensor-copied kernels.
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 
@@ -34,7 +39,13 @@ const Case kCases[] = {
     {"attn q+k+v 12288,1024,1024 x 5120", {12288, 1024, 1024}, 3, 5120, wg::Epilogue::Store},
     {"FFN gate/up SwiGLU 17408 x 5120", {17408, 17408}, 2, 5120, wg::Epilogue::SwiGLU},
     {"FFN down 5120 x 17408 +bf16", {5120}, 1, 17408, wg::Epilogue::AddBf16},
+    // Muse Glimmer 1.5 (src/models/museglimmer/session_forward.cpp: Session::layers)
+    {"glimmer qgkv 8704 x 6656", {8704}, 1, 6656, wg::Epilogue::Store},
+    {"glimmer o 6656 x 4096", {6656}, 1, 4096, wg::Epilogue::Store},
+    {"glimmer gate/up SwiGLU 19968 x 6656", {19968, 19968}, 2, 6656, wg::Epilogue::SwiGLU},
+    {"glimmer down 6656 x 19968", {6656}, 1, 19968, wg::Epilogue::Store},
 };
+constexpr int64_t kMaxRows = 19968;   // the widest matrix of the cases
 
 uint64_t fnv(const void* p, size_t n, uint64_t h = 1469598103934665603ull) {
     const uint8_t* b = (const uint8_t*) p;
@@ -79,7 +90,7 @@ uint64_t run(OnCard& oc, const Case& cs, const std::vector<float>& x, const std:
     wg::pack(d_x, cs.K, cs.K, T, oc.act, nullptr);
     if (oc.y16) cudaMemcpy(oc.y16, resid.data(), resid.size() * 2, cudaMemcpyHostToDevice);
     for (float* y : oc.y)
-        if (y) cudaMemset(y, 0, (size_t) R * 17408 * 4);
+        if (y) cudaMemset(y, 0, (size_t) R * kMaxRows * 4);
     wg::gemm(oc.c, oc.act, T, oc.ws, nullptr);
     cudaDeviceSynchronize();
     uint64_t h = 1469598103934665603ull;
@@ -114,7 +125,7 @@ void setup(OnCard& oc, int dev, const Case& cs, const std::vector<std::vector<ui
     for (int i = 0; i < cs.n; ++i) {
         float* y = cs.epi == wg::Epilogue::AddBf16 || (cs.epi == wg::Epilogue::SwiGLU && i == 1)
                        ? nullptr
-                       : (float*) oc.alloc((size_t) R * 17408 * 4);
+                       : (float*) oc.alloc((size_t) R * kMaxRows * 4);
         oc.y.push_back(y);
         oc.c.m[i] = {oc.up(mats[(size_t) i]), cs.rows[i], sc, y, cs.rows[i]};
     }
@@ -135,7 +146,69 @@ void setup(OnCard& oc, int dev, const Case& cs, const std::vector<std::vector<ui
 
 }  // namespace
 
-int main() {
+// the twin check on CUDA0 (see the top)
+int twin(bool only_glimmer) {
+    cudaDeviceProp pr;
+    cudaGetDeviceProperties(&pr, 0);
+    std::printf("CUDA0 %s sm_%d%d: own kernels against the older cards' twins\n", pr.name, pr.major, pr.minor);
+    std::mt19937 rng(11);
+    std::normal_distribution<float> nd;
+    int fails = 0;
+    wg::plan_device(-1);
+    for (const Case& cs : kCases) {
+        if (only_glimmer && std::strncmp(cs.name, "glimmer", 7) != 0) continue;
+        std::vector<std::vector<uint8_t>> mats;
+        for (int i = 0; i < cs.n; ++i) {
+            std::vector<uint8_t> m(np::bytes(cs.rows[i], cs.K));
+            const size_t so = np::scale_offset(cs.rows[i], cs.K);
+            for (size_t j = 0; j < so; ++j) m[j] = (uint8_t) rng();
+            for (size_t j = so; j < m.size(); ++j) m[j] = (uint8_t) (rng() % 0x7f);
+            mats.push_back(std::move(m));
+        }
+        std::vector<float> x((size_t) R * cs.K);
+        for (float& v : x) v = nd(rng);
+        std::vector<uint16_t> resid((size_t) R * cs.rows[0]);
+        for (uint16_t& v : resid) v = (uint16_t) (0x3c00 + rng() % 0x0400);
+        int match = 0;
+        for (int T = 1; T <= R; ++T) {
+            wg::force_peer_kernels(false);
+            OnCard a;
+            setup(a, 0, cs, mats);
+            const uint64_t h0 = run(a, cs, x, resid, T);
+            wg::force_peer_kernels(true);
+            OnCard b;
+            setup(b, 0, cs, mats);
+            const uint64_t h1 = run(b, cs, x, resid, T);
+            wg::force_peer_kernels(false);
+            match += h0 == h1;
+            if (h0 != h1) std::printf("  %s T=%d: own %016llx, twin %016llx  FAIL\n", cs.name, T, (unsigned long long) h0, (unsigned long long) h1);
+        }
+        std::printf("%-36s twins: %2d of %d windows bitwise\n", cs.name, match, R);
+        fails += R - match;
+    }
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        std::printf("CUDA: %s\n", cudaGetErrorString(e));
+        ++fails;
+    }
+    std::printf("%s\n", fails ? "FAILED" : "all passed");
+    return fails ? 1 : 0;
+}
+
+int main(int argc, char** argv) {
+    bool only_glimmer = false, twin_only = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--twin") == 0) twin_only = true;
+        if (std::strcmp(argv[i], "--only") == 0 && i + 1 < argc && std::strcmp(argv[i + 1], "glimmer") == 0) only_glimmer = true;
+    }
+    if (twin_only) {
+        int n1 = 0;
+        if (cudaGetDeviceCount(&n1) != cudaSuccess || n1 < 1) {
+            std::printf("no GPU; skipped\n");
+            return 77;
+        }
+        return twin(only_glimmer);
+    }
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || n < 2) {
         std::printf("two GPUs needed; skipped\n");
@@ -143,11 +216,15 @@ int main() {
     }
     int sms[2] = {};
     for (int d = 0; d < 2; ++d) cudaDeviceGetAttribute(&sms[d], cudaDevAttrMultiProcessorCount, d);
-    std::printf("CUDA0 %d SMs, CUDA1 %d SMs\n", sms[0], sms[1]);
+    cudaDeviceProp pr[2];
+    for (int d = 0; d < 2; ++d) cudaGetDeviceProperties(&pr[d], d);
+    std::printf("CUDA0 %s sm_%d%d %d SMs, CUDA1 %s sm_%d%d %d SMs\n", pr[0].name, pr[0].major, pr[0].minor, sms[0], pr[1].name,
+                pr[1].major, pr[1].minor, sms[1]);
     std::mt19937 rng(11);
     std::normal_distribution<float> nd;
     int fails = 0, own_diff = 0, own_total = 0;
     for (const Case& cs : kCases) {
+        if (only_glimmer && std::strncmp(cs.name, "glimmer", 7) != 0) continue;
         std::vector<std::vector<uint8_t>> mats;
         for (int i = 0; i < cs.n; ++i) {
             std::vector<uint8_t> m(np::bytes(cs.rows[i], cs.K));

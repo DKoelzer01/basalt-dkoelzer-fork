@@ -83,6 +83,10 @@ struct Call {
 /// that runs some of the main card's layers plans as the main card, so its rows are the main card's.
 void plan_device(int device);
 
+/// Tests: run the NVFP4 windows on the older cards' kernels (cp.async stages, no tensor copies) on any device; an older
+/// card (a peer architecture of a -DPEER_AMPERE / -DPEER_ADA build) always runs them.
+void force_peer_kernels(bool on);
+
 /// The workspace a call needs for each group of kRows rows (its shape and the planning device).
 void workspace_need(const Call& c, std::size_t& partial_floats, std::size_t& tickets);
 

@@ -95,20 +95,60 @@ template <int N> __device__ __forceinline__ void cp_async(void* smem, const void
 }
 __device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
 __device__ __forceinline__ unsigned smem_u32(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
+// The tensor-copied stages (TM) use sm_90 instructions; an older card's build of the file keeps them out of its code (no TM
+// kernel is launched there: gemm runs the cp.async kernels on such a card).
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
+#define BASALT_WG_TM_CODE 1
+#else
+#define BASALT_WG_TM_CODE 0
+#endif
 __device__ __forceinline__ void mbar_wait(unsigned long long* b, unsigned parity) {
+#if BASALT_WG_TM_CODE
     asm volatile("{\n.reg .pred d;\nw_%=:\nmbarrier.try_wait.parity.shared::cta.b64 d, [%0], %1;\n@d bra e_%=;\nbra w_%=;\ne_%=:\n}\n"
                  ::"r"(smem_u32(b)), "r"(parity) : "memory");
+#else
+    __trap();
+#endif
 }
 __device__ __forceinline__ void mbar_expect(unsigned long long* b, unsigned bytes) {
+#if BASALT_WG_TM_CODE
     asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(smem_u32(b)), "r"(bytes) : "memory");
+#else
+    __trap();
+#endif
+}
+__device__ __forceinline__ void mbar_init(unsigned long long* b) {
+#if BASALT_WG_TM_CODE
+    asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" ::"r"(smem_u32(b)) : "memory");
+#else
+    __trap();
+#endif
+}
+__device__ __forceinline__ void mbar_init_fence() {
+#if BASALT_WG_TM_CODE
+    asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+#endif
+}
+__device__ __forceinline__ void fence_proxy_async() {
+#if BASALT_WG_TM_CODE
+    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+#endif
 }
 __device__ __forceinline__ void tma_2d(void* dst, const WMap* map, int c0, int c1, unsigned long long* b) {
+#if BASALT_WG_TM_CODE
     asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];"
                  ::"r"(smem_u32(dst)), "l"(map), "r"(c0), "r"(c1), "r"(smem_u32(b)) : "memory");
+#else
+    __trap();
+#endif
 }
 __device__ __forceinline__ void bulk_copy(void* dst, const void* src, unsigned bytes, unsigned long long* b) {
+#if BASALT_WG_TM_CODE
     asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
                  ::"r"(smem_u32(dst)), "l"(src), "r"(bytes), "r"(smem_u32(b)) : "memory");
+#else
+    __trap();
+#endif
 }
 template <int N> __device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N)); }
 
@@ -128,9 +168,16 @@ __device__ __forceinline__ unsigned s8x2_bf16(unsigned x) {
     return h;
 }
 __device__ __forceinline__ unsigned bf16x2_mul(unsigned a, unsigned b) {
+#if BASALT_NARROW_SW
+    // below sm_90: the product of two bf16 values is exact in fp32, so one rounding to bf16 gives mul.rn's bits
+    const float lo = __uint_as_float(a << 16) * __uint_as_float(b << 16);
+    const float hi = __uint_as_float(a & 0xffff0000u) * __uint_as_float(b & 0xffff0000u);
+    return f32x2_bf16x2_sw(lo, hi);
+#else
     unsigned d;
     asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(d) : "r"(a), "r"(b));
     return d;
+#endif
 }
 __device__ __forceinline__ uint4 ld_nc16(const void* p) {
     uint4 v;
@@ -187,7 +234,7 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
         if constexpr (TM) {
             if (threadIdx.x == 0) {
                 mbar_expect(&full[stage], NM * MBP);
-                asm volatile("fence.proxy.async.shared::cta;" ::: "memory");   // the stage's earlier reads before the copies
+                fence_proxy_async();   // the stage's earlier reads before the copies
 #pragma unroll
                 for (int m = 0; m < NM; ++m) {
                     const int mat = NM == 1 ? mi : m;
@@ -247,8 +294,8 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
     if constexpr (TM) {
         if (threadIdx.x == 0) {
 #pragma unroll
-            for (int j = 0; j < ST; ++j) asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" ::"r"(smem_u32(&full[j])) : "memory");
-            asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+            for (int j = 0; j < ST; ++j) mbar_init(&full[j]);
+            mbar_init_fence();
         }
         __syncthreads();
     }
