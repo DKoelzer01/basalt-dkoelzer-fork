@@ -89,6 +89,8 @@ struct GpuModes {
     bool split_main_first = false;  ///< its split fills the main card first (GpuCards::main_first)
     bool split_older = false;       ///< its split takes an older card the build has peer code for (sm_89 / sm_86 / sm_80 with
                                     ///< -DPEER_ADA=ON / -DPEER_AMPERE=ON): that card runs its layers on its own kernels
+    int split_older_min = 80;       ///< the lowest compute capability (major * 10 + minor) those kernels cover: an older card
+                                    ///< below it (sm_75 in a -DPEER_TURING=ON build) is refused for the split
 };
 
 /// Empty when `model` runs the choice's mode on that many cards of `visible`; else the refusal naming the model and the
