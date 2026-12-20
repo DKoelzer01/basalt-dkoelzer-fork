@@ -21,6 +21,7 @@ SplitShared::~SplitShared() {
         const core::OnDevice on(c.dev);
         c.sh.reset();
         if (c.done) cudaEventDestroy(c.done);
+        if (c.copied) cudaEventDestroy(c.copied);
         if (c.stream) cudaStreamDestroy(c.stream);
     }
     for (void* p : host) cudaFreeHost(p);
@@ -44,7 +45,8 @@ bool SplitShared::init(const MuseGlimmerModel& m, int rows, std::string& err) {
         Card& cd = cards[(size_t) c];
         cd.dev = m.device_of(c);
         const core::OnDevice on(cd.dev);
-        if (cudaEventCreateWithFlags(&cd.done, cudaEventDisableTiming) != cudaSuccess) {
+        if (cudaEventCreateWithFlags(&cd.done, cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&cd.copied, cudaEventDisableTiming) != cudaSuccess) {
             cudaGetLastError();
             err = "cannot create an event on CUDA" + std::to_string(cd.dev);
             return false;
@@ -245,6 +247,82 @@ bool Session::split_window(int rows, int head, int64_t full_keys, float* logits,
 // copied to the next card (no rounding at the cut); the main card's stream waits for the last card. An older card
 // (CardCut::older) takes the residual alone and runs its layers A16 (PromptPath::forward_a16); the card after one makes
 // its first layer's input itself.
+// (fork) Pipelined chunks (PromptPath::pipe_wanted): the main card's chunk k+1 runs while the later cards run chunk k. A
+// card's rows are free for its next chunk once the card after it copied them (its `copied`); the chunk before's later
+// taps (their bf16 rows staged on the main card) and its drafter commit run on the main card after its last card is done
+// (split_prompt_finish), into the tap sum of their own chunk (two alternate). The same kernels on the same rows as
+// split_prompt: only the order across the cards changes.
+bool Session::split_pipe_ok(bool beside) const {
+    if (beside || !m_.cut().split() || !PromptPath::pipe_wanted()) return false;
+    if (!m_.has_drafter()) return true;
+    int later = 0;
+    for (int j = 0; j < kTaps; ++j)
+        if (kTapLayers[j] >= m_.cut().end(0)) {
+            if (j == 0) return false;
+            ++later;
+        }
+    return later <= PromptPath::kLaterTaps && sh_->prompt.pipe_ready();
+}
+
+void Session::split_prompt_pipe(const int32_t* tokens, int n, int64_t pos0) {
+    SplitShared& sp = *sh_->split;
+    const int E = g_.n_embd;
+    PromptPath& mp = sh_->prompt;
+    cudaStreamWaitEvent(stream_, sp.cards[1].copied, 0);   // the main card's rows of the chunk before, copied on
+    mp.use_dacc(pipe_k_ & 1);
+    mp.chunk(tokens, n, pos0, caches_, stream_, false, m_.cut().end(0));
+    {
+        const core::OnDevice on(sp.cards[0].dev);
+        cudaEventRecord(sp.cards[0].done, stream_);
+    }
+    split_prompt_finish();   // the chunk before's last card, then its later taps and commit, after this chunk's main layers
+    const PromptPath* prev = &mp;
+    cudaStream_t prev_st = stream_;
+    for (int c = 1; c < m_.cut().cards(); ++c) {
+        SplitShared::Card& before = sp.cards[(size_t) c - 1];
+        SplitShared::Card& cd = sp.cards[(size_t) c];
+        if (c > 1) {
+            const core::OnDevice on(before.dev);
+            cudaEventRecord(before.done, prev_st);
+        }
+        const core::OnDevice on(cd.dev);
+        PromptPath& p = cd.sh->prompt;
+        p.taps_to(&mp, stream_, true);
+        cudaStreamWaitEvent(cd.stream, before.done, 0);
+        if (c + 1 < m_.cut().cards()) cudaStreamWaitEvent(cd.stream, sp.cards[(size_t) c + 1].copied, 0);   // its rows of the chunk before, copied on
+        const int32_t* pos = p.positions(n, pos0, cd.stream);
+        const bool older = m_.cut().older_card(c), after_older = m_.cut().older_card(c - 1);
+        cudaMemcpyPeerAsync(p.x_rows(), cd.dev, prev->x_rows(), before.dev, (size_t) n * E * 4, cd.stream);
+        if (!older && !after_older) {
+            cudaMemcpyPeerAsync(p.a4_rows(), cd.dev, prev->a4_rows(), before.dev, basalt::prefill::fp4_dense::act_bytes(n, E), cd.stream);
+            cudaMemcpyPeerAsync(p.gs_rows(), cd.dev, prev->gs_rows(), before.dev, (size_t) n * 4, cd.stream);
+        }
+        cudaEventRecord(cd.copied, cd.stream);
+        if (older) p.forward_a16(m_.cut().begin(c), m_.cut().end(c), n, pos0, pos, caches_, cd.stream);
+        else p.forward(m_.cut().begin(c), m_.cut().end(c), n, pos0, pos, caches_, cd.stream, false, after_older);
+        prev = &p;
+        prev_st = cd.stream;
+    }
+    {
+        const SplitShared::Card& last = sp.cards.back();
+        const core::OnDevice on(last.dev);
+        cudaEventRecord(last.done, prev_st);
+    }
+    pipe_pending_ = true, pipe_n_ = n, pipe_pos_ = pos0, ++pipe_k_;
+}
+
+void Session::split_prompt_finish() {
+    if (!pipe_pending_) return;
+    pipe_pending_ = false;
+    SplitShared& sp = *sh_->split;
+    cudaStreamWaitEvent(stream_, sp.cards.back().done, 0);
+    PromptPath& mp = sh_->prompt;
+    if (!ds_) return;
+    mp.use_dacc((pipe_k_ - 1) & 1);
+    mp.later_taps(pipe_n_, stream_);
+    mp.draft_commit(*ds_, pipe_n_, pipe_pos_, stream_);
+}
+
 void Session::split_prompt(const int32_t* tokens, const float* pic, int n, int64_t pos0) {
     SplitShared& sp = *sh_->split;
     const int E = g_.n_embd;

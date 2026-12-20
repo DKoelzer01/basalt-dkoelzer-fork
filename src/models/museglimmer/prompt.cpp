@@ -48,6 +48,11 @@ void PromptPath::layout(Carve& c, const Geometry& g) {
     blas_ws_ = c.take<uint8_t>(kBlasWorkspace);
     zero_ = c.take<float>(1);
     if (g.draft.layers > 0) dacc_ = c.take<float>(C * E), dact_ = c.take<uint16_t>(C * E), cpos_ = c.take<int32_t>(C * 3);
+    dacc_a_ = dacc_;
+    if (g.draft.layers > 0 && !older_ && pipe_wanted()) {   // (fork) pipelined chunks' tap sum and staged tap rows
+        dacc2_ = c.take<float>(C * E);
+        for (uint16_t*& t : ltap_) t = c.take<uint16_t>(C * E);
+    }
     if (older_) {
         a16_ = c.take<uint16_t>(C * std::max(E, qd)), a16h_ = c.take<uint16_t>(C * F);
         wblk_ = c.take<uint16_t>((size_t) kA16Bytes / 2);
@@ -57,6 +62,11 @@ void PromptPath::layout(Carve& c, const Geometry& g) {
             ids_ = c.take<int32_t>(C), bounds_ = c.take<int32_t>(2);
         }
     }
+}
+
+bool PromptPath::pipe_wanted() {
+    const char* e = std::getenv("BASALT_GLIMMER_SPLIT_PIPE");
+    return e && e[0] == '1';
 }
 
 bool PromptPath::a8_wanted() {
@@ -77,7 +87,7 @@ PromptPath::~PromptPath() {
         if (e) cudaEventDestroy(e);
     if (beside_) cudaStreamDestroy(beside_);
     if (staged_) cudaEventDestroy(staged_);
-    for (cudaEvent_t e : {tap_sent_, tap_used_})
+    for (cudaEvent_t e : {tap_sent_, tap_used_, ltap_free_})
         if (e) cudaEventDestroy(e);
     if (io_h_) cudaFreeHost(io_h_);
     if (cpos_h_) cudaFreeHost(cpos_h_);
@@ -119,6 +129,12 @@ bool PromptPath::init(const MuseGlimmerModel& m, std::string& err) {
         f16_ = major * 10 + minor < 80;
         a8_ = a8_wanted();
         if (a8_) mmq_ = std::make_unique<basalt::prefill::mmq::Context>();
+    }
+    if (m.cut().split() && dev == m.device() && m.has_drafter() && pipe_wanted() &&
+        cudaEventCreateWithFlags(&ltap_free_, cudaEventDisableTiming) != cudaSuccess) {
+        cudaGetLastError();
+        err = "cannot create the prompt path's tap event";
+        return false;
     }
     if (m.cut().split() && dev != m.device()) {   // [split] a later card: its products take the main card's algorithms
         main_bits_ = std::make_unique<MainCardBlas>();

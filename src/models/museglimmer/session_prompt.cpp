@@ -23,18 +23,21 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     const cudaStream_t ps = r.beside ? sh_->prompt.beside_stream() : stream_;
     if (r.beside) cudaStreamSynchronize(stream_);   // after the session's own work
     int windows = 0;
+    const bool pipe = split_pipe_ok(r.beside);   // (fork) the chunks overlap across the cards
+    pipe_pending_ = false, pipe_k_ = 0;
     for (int t0 = 0; t0 < r.n_tokens;) {
         if (r.stop && r.stop()) break;
         const int64_t at = r.pos + t0;
         const int n = (int) std::min<int64_t>(r.n_tokens - t0, (at / kChunk + 1) * kChunk - at);
         if ((at + n - 1) % kChunk >= kRows) {   // the prompt path
             try {
-                if (m_.cut().split()) split_prompt(r.tokens + t0, nullptr, n, at);
+                if (pipe) split_prompt_pipe(r.tokens + t0, n, at);   // (fork) its commit in split_prompt_finish
+                else if (m_.cut().split()) split_prompt(r.tokens + t0, nullptr, n, at);
                 else sh_->prompt.chunk(r.tokens + t0, n, at, caches_, ps, r.beside);
             } catch (const std::exception& e) {
                 return {model::Status::Error, std::string("museglimmer: the prompt: ") + e.what()};
             }
-            if (ds_) sh_->prompt.draft_commit(*ds_, n, at, ps);
+            if (ds_ && !pipe) sh_->prompt.draft_commit(*ds_, n, at, ps);
             if (!check(err)) return {model::Status::Error, "museglimmer: " + err};
             if (cudaStreamSynchronize(ps) != cudaSuccess) return {model::Status::Error, "museglimmer: the prompt failed"};
             hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
@@ -49,6 +52,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             if (!check(err) || cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: the prompt failed"};
             hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
         } else {
+            split_prompt_finish();   // (fork) a pipelined chunk before this window
             if (!forward(r.tokens + t0, n, at, 0, err)) return {model::Status::Error, "museglimmer: " + err};
             draft_commit(x_->draft.dacc, n, at, stream_);
             hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
@@ -60,6 +64,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             r.progress(t0);
         }
     }
+    split_prompt_finish();   // (fork) the pipeline's last chunk
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: the prompt failed"};
     stale_ = false;
     return {};

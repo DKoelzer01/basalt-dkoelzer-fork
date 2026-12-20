@@ -224,6 +224,13 @@ private:
     void split_card_body(int card, int rows, int64_t full_keys);
     void split_main_body(int rows, int head, int64_t full_keys, float* logits);
     void split_prompt(const int32_t* tokens, const float* rows, int n, int64_t pos0);
+    // (fork) pipelined chunks (split_forward.cpp): a call's chunks overlap across the cards; split_prompt_finish ends the last
+    bool split_pipe_ok(bool beside) const;
+    void split_prompt_pipe(const int32_t* tokens, int n, int64_t pos0);
+    void split_prompt_finish();
+    bool pipe_pending_ = false;
+    int pipe_n_ = 0, pipe_k_ = 0;
+    int64_t pipe_pos_ = 0;
     bool split_sync() const;
     // batch_draft.cpp: draft_begin of ss[0..count) (sessions of this model), as passes of as many blocks as the main
     // scratch's rows hold

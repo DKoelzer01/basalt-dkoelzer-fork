@@ -56,7 +56,16 @@ public:
     /// On a split's later card the tap's rows go to the main card's path (taps_to) and its block runs there, in j order.
     void drafter_tap(int j, const float* x, int rows, cudaStream_t st);
     /// [split] A later card's taps: into the main card's path `main` (its x_rows() as their staging) on `main_st`.
-    void taps_to(PromptPath* main, cudaStream_t main_st) { main_ = main, main_st_ = main_st; }
+    void taps_to(PromptPath* main, cudaStream_t main_st, bool pipe = false) { main_ = main, main_st_ = main_st, pipe_taps_ = pipe; }
+    // (fork) pipelined chunks (BASALT_GLIMMER_SPLIT_PIPE=1, Session::split_prompt_pipe): on the main card, two tap sums (a
+    // chunk's, and the one before's until its later taps are in) and the later cards' tap rows as bf16 (kLaterTaps of them);
+    // a later card stages its taps there (pipe_taps_) once the main card has used the chunk before's (ltap_free_)
+    static bool pipe_wanted();
+    static constexpr int kLaterTaps = 2;
+    bool pipe_ready() const { return dacc2_ != nullptr && ltap_free_ != nullptr; }
+    void use_dacc(int i) { if (dacc2_) dacc_ = i ? dacc2_ : dacc_a_; }
+    /// the later cards' taps of the chunk before (staged as bf16 rows) into the tap sum, in j order
+    void later_taps(int rows, cudaStream_t st);
     /// The last chunk's rows (its tap sum) into a session's drafter rings at pos0 .. (drafter.cpp).
     void draft_commit(DraftState& ds, int rows, int64_t pos0, cudaStream_t st);
     /// Layers l0 .. l1 - 1 of a chunk of `rows` rows at positions `pos` (device, pos0..). l0 == 0: from the embedded rows
@@ -130,6 +139,10 @@ private:
     void* blas_ws_ = nullptr;
     float* zero_ = nullptr;                                     // the products' beta
     float* dacc_ = nullptr;                                     // with a drafter: the chunk's tap sum [C][E]
+    float *dacc_a_ = nullptr, *dacc2_ = nullptr;                // (fork, pipelined) the two tap sums
+    uint16_t* ltap_[kLaterTaps] = {};                           // (fork, pipelined) the later cards' tap rows [C][E] bf16
+    cudaEvent_t ltap_free_ = nullptr;                           // (fork, pipelined) the staged tap rows used
+    bool pipe_taps_ = false;                                    // (fork, pipelined) on a later card: stage the taps
     void* dact_ = nullptr;                                      // and its bf16 rows [C][E] (a tap's, then the context's)
     int32_t* cpos_ = nullptr;                                   // and the rows' positions [C][3]
     int32_t* cpos_h_ = nullptr;                                 // (pinned staging)

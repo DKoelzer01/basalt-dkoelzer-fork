@@ -7,6 +7,7 @@
 #include "models/museglimmer/session_internal.hpp"
 
 #include <cmath>
+#include <stdexcept>
 
 namespace basalt::models::museglimmer {
 namespace {
@@ -45,6 +46,18 @@ void Session::drafter_tap(int j, const float* x, int rows) {
 void PromptPath::drafter_tap(int j, const float* x, int rows, cudaStream_t st) {
     if (!m_->has_drafter()) return;
     const int E = m_->geo().n_embd;
+    if (main_ && pipe_taps_) {   // (fork, pipelined) the tap's bf16 rows staged on the main card, its block run there later
+        int lead = 0;   // the taps on the main card
+        while (lead < kTaps && kTapLayers[lead] < m_->cut().end(0)) ++lead;
+        const int slot = j - lead;
+        if (slot < 0 || slot >= kLaterTaps) throw std::logic_error("museglimmer prompt: a pipelined later tap past the staging");
+        int dev = 0;
+        cudaGetDevice(&dev);
+        wg::pack(x, E, E, rows, dact_, st);
+        cudaStreamWaitEvent(st, main_->ltap_free_, 0);
+        cudaMemcpyPeerAsync(main_->ltap_[slot], m_->device(), dact_, dev, (size_t) rows * E * 2, st);
+        return;
+    }
     if (main_) {   // [split] a later card: the rows to the main card, whose path runs the tap (the staging free once it has)
         int dev = 0;
         cudaGetDevice(&dev);
@@ -63,6 +76,18 @@ void PromptPath::drafter_tap(int j, const float* x, int rows, cudaStream_t st) {
     // the chunk's MLP output is spent once its layer has ended
     product(m_->drafter().fc[j], j == 0 ? dacc_ : mlp_, E, dact_, rows, st);
     if (j > 0) bk::add_scaled(dacc_, mlp_, nullptr, (int64_t) rows * E, st);
+}
+
+void PromptPath::later_taps(int rows, cudaStream_t st) {
+    if (!m_->has_drafter() || !dacc2_) return;
+    const int E = m_->geo().n_embd;
+    int slot = 0;
+    for (int j = 0; j < kTaps; ++j) {
+        if (kTapLayers[j] < m_->cut().end(0)) continue;
+        product(m_->drafter().fc[j], j == 0 ? dacc_ : mlp_, E, ltap_[slot++], rows, st);
+        if (j > 0) bk::add_scaled(dacc_, mlp_, nullptr, (int64_t) rows * E, st);
+    }
+    cudaEventRecord(ltap_free_, st);
 }
 
 void PromptPath::draft_commit(DraftState& ds, int rows, int64_t pos0, cudaStream_t st) {
