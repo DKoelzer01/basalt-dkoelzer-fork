@@ -6,7 +6,11 @@
 #include "basalt/prefill/fp4_dense.hpp"
 
 #include <atomic>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <string>
+#include <unistd.h>
 
 namespace basalt::models::museglimmer {
 
@@ -217,7 +221,24 @@ bool Session::split_window(int rows, int head, int64_t full_keys, float* logits,
         const core::OnDevice on(m_.device_of(c));
         if (!(*gs)[(size_t) c].launch(sp.cards[(size_t) c].stream, err)) return false;
     }
-    return (*gs)[0].launch(stream_, err);
+    if (!(*gs)[0].launch(stream_, err)) return false;
+    // [debug, fork] BASALT_SPLIT_DUMP=<prefix>: each window's rows (tokens, positions), the main card's output rows (the
+    // next card's input) and the last card's final-normed rows, appended to <prefix>.<pid>
+    if (const char* dp = std::getenv("BASALT_SPLIT_DUMP")) {
+        cudaStreamSynchronize(stream_);
+        sp.sync();
+        const std::string path = std::string(dp) + "." + std::to_string((long) getpid());
+        if (FILE* f = std::fopen(path.c_str(), "ab")) {
+            const int32_t hdr[3] = {rows, g_.n_embd, view_ ? view_->n : 0};
+            std::fwrite(hdr, 4, 3, f);
+            std::fwrite(staged_h_, 4, (size_t) rows, f);
+            std::fwrite(staged_h_ + x_->R, 4, (size_t) rows, f);
+            std::fwrite(sp.into[1].x, 4, (size_t) rows * g_.n_embd, f);
+            std::fwrite(sp.ret, 4, (size_t) rows * g_.n_embd, f);
+            std::fclose(f);
+        }
+    }
+    return true;
 }
 
 // ---- a prompt chunk or a picture's rows: each card's prompt path in turn, the residual and the next layer's input
