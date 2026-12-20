@@ -36,8 +36,12 @@ struct SlicedCfg {
 };
 
 template <int N> __device__ __forceinline__ void cp_async_ca(void* smem, const void* gmem) {
+#if BASALT_SM75
+    sm75::copy_now<N>(smem, gmem);
+#else
     const unsigned s = (unsigned) __cvta_generic_to_shared(smem);
     asm volatile("cp.async.ca.shared.global [%0], [%1], %2;\n" ::"r"(s), "l"(gmem), "n"(N));
+#endif
 }
 
 // One block's 16 rows: tile `tile` of the call's tiles.

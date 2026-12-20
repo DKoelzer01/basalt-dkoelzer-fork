@@ -10,8 +10,12 @@
 #include "attn_split.cuh"
 #include "kv_fp4.cuh"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/sm75_compat.cuh"
 #include "basalt/models/museglimmer/kernels.hpp"
 
+#include <algorithm>
+#include <mutex>
+#include <map>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
@@ -96,10 +100,22 @@ __device__ __forceinline__ void ldsm_x4_t(unsigned& r0, unsigned& r1, unsigned& 
                  : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(smem_u32(p)));
 }
 __device__ __forceinline__ void mma16816(float (&c)[4], const unsigned (&a)[4], unsigned b0, unsigned b1) {
+#if BASALT_SM75   // a Turing card: two m16n8k8 steps (sm75_compat.cuh)
+    basalt::kernels::sm75::mma_k16_f16(c, a[0], a[1], a[2], a[3], b0, b1);
+#else
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#endif
 }
+// (a Turing card, sm_75: the copies done at issue, commit and wait empty; sm75_compat.cuh)
+#if BASALT_SM75
+__device__ __forceinline__ void cp16(void* dst, const void* src, bool ok) { basalt::kernels::sm75::copy_now<16>(dst, src, ok ? 16u : 0u); }
+__device__ __forceinline__ void cp4(void* dst, const void* src, bool ok) { basalt::kernels::sm75::copy_now<4>(dst, src, ok ? 4u : 0u); }
+__device__ __forceinline__ void cp8(void* dst, const void* src, bool ok) { basalt::kernels::sm75::copy_now<8>(dst, src, ok ? 8u : 0u); }
+__device__ __forceinline__ void cp_commit() {}
+__device__ __forceinline__ void cp_wait_all() {}
+#else
 __device__ __forceinline__ void cp16(void* dst, const void* src, bool ok) {
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(smem_u32(dst)), "l"(src), "r"(ok ? 16 : 0));
 }
@@ -111,6 +127,7 @@ __device__ __forceinline__ void cp8(void* dst, const void* src, bool ok) {
 }
 __device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
 __device__ __forceinline__ void cp_wait_all() { asm volatile("cp.async.wait_group 0;\n" ::); }
+#endif
 __device__ __forceinline__ unsigned pack_h2(float lo, float hi) {
     const __half2 h = __floats2half2_rn(lo, hi);
     return *reinterpret_cast<const unsigned*>(&h);
@@ -537,6 +554,20 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
     }
 }
 
+// [fork, sm_75] the shared memory a block of the current device may hold (cached per device)
+size_t optin_smem() {
+    static std::mutex mu;
+    static std::map<int, size_t> known;
+    int dev = 0;
+    cudaGetDevice(&dev);
+    std::lock_guard<std::mutex> lock(mu);
+    const auto it = known.find(dev);
+    if (it != known.end()) return it->second;
+    int v = 0;
+    cudaDeviceGetAttribute(&v, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
+    return known[dev] = (size_t) v;
+}
+
 template <int RG, int KF>
 void launch_kf(const MmaArgs& a, int rows, dim3 grid, cudaStream_t st) {
     using C = Cfg<RG, kDecKeys>;
@@ -546,7 +577,9 @@ void launch_kf(const MmaArgs& a, int rows, dim3 grid, cudaStream_t st) {
     static_assert(kMaxSmem <= 99 * 1024, "decode attention block fits within dynamic shared memory");
     const auto kernel = attn_mma_kernel<RG, KF>;
     const size_t smem = C::smem(kDirect, kFrag, a.tree != nullptr);
-    cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kMaxSmem);
+    // [fork, sm_75] the allowance is the largest block this kernel takes, within what the card lets a block hold (64 KiB
+    // on Turing; attn_chunks picks a group that fits)
+    cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) std::min(kMaxSmem, optin_smem()));
     bk::launch_pdl(kernel, grid, dim3(C::kThreads), smem, st, a, rows);
 }
 
@@ -580,7 +613,11 @@ void attn_chunks(const Attn& d, int rows, cudaStream_t st) {
         const int e = d.kv.at.n > 0 ? d.kv.at.row0[s + 1] : rows;
         if (e - b > max_seg) max_seg = e - b;
     }
-    const int rg = max_seg > kDecRows4 && keys > 4096 ? kDecRows8 : max_seg > 1 ? kDecRows4 : 1;
+    int rg = max_seg > kDecRows4 && keys > 4096 ? kDecRows8 : max_seg > 1 ? kDecRows4 : 1;
+    // [fork, sm_75] a wide group whose block outgrows the card's shared memory (an fp16 cache's tree windows on Turing:
+    // 8 private tiles, 68 KiB) runs as small groups: a row's result does not depend on its group
+    if (rg == kDecRows8 && Cfg<kDecRows8, kDecKeys>::smem(d.kv_type == KvType::F16, false, d.tree != nullptr) > optin_smem())
+        rg = kDecRows4;
     int ngrp = 0;
     for (int s = 0; s < nseg; ++s) {
         const int b = d.kv.at.n > 0 ? d.kv.at.row0[s] : 0;

@@ -263,6 +263,21 @@ bool peer_here() {
     return known[dev] = major != 0 && !core::cuda_cc_is_ours(major, minor);
 }
 
+// Whether the current device is a Turing card (sm_75): its NVFP4 windows run the peer kernels in three stages, as its
+// 64 KiB of shared memory a block holds (nvfp4_wide_turing)
+bool turing_here() {
+    static std::mutex mu;
+    static std::map<int, bool> known;
+    const int dev = current_device();
+    std::lock_guard<std::mutex> lock(mu);
+    const auto it = known.find(dev);
+    if (it != known.end()) return it->second;
+    int major = 0, minor = 0;
+    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+    cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+    return known[dev] = major != 0 && major * 10 + minor < 80;
+}
+
 // blocks of k a device holds per SM (read on that device, the current one, after raising the kernel's smem allowance
 // there), cached per device and kernel
 std::mutex per_sm_mu;
@@ -273,6 +288,11 @@ int per_sm_here(const Kernel& k) {
     const auto it = per_sm_known.find({dev, k.entry()});
     if (it != per_sm_known.end()) return it->second;
     int per_sm = 0;
+    // [fork, sm_75] a kernel whose block outgrows this card's shared memory (the main card's planning kernels on a 64 KiB
+    // Turing card) never runs here: it counts one block an SM for a plan made here (a split plans on its main card)
+    int optin = 0;
+    cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
+    if (optin > 0 && k.smem > optin) return per_sm_known[{dev, k.entry()}] = 1;
     cudaFuncSetAttribute(k.entry(), cudaFuncAttributeMaxDynamicSharedMemorySize, k.smem);
     cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, k.entry(), k.threads, k.smem);
     check("window gemm: occupancy");
@@ -529,10 +549,14 @@ void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stre
     const int nt = T > 32 ? 8 : T > 16 ? 4 : T > 8 ? 2 : 1;   // 8-column tiles; a row's sums are the same in any
     // an NVFP4 window runs the wide blocks over the plan's slices (the same sums), its tiles their rows'; an older card
     // their cp.async twins, a wave of its own SMs (the grid sets no sums)
-    const bool wide = c.fmt == Format::Nvfp4, peer = wide && peer_here();
+    const bool wide = c.fmt == Format::Nvfp4, peer = wide && peer_here(), turing = peer && turing_here();
     const Kernel& k = !wide ? kernel_for(c, nt)
-                      : c.epi == Epilogue::SwiGLU ? (peer ? detail::nvfp4_swiglu_wide_peer(nt) : detail::nvfp4_swiglu_wide(nt))
-                                                  : (peer ? detail::nvfp4_wide_peer(nt) : detail::nvfp4_wide(nt));
+                      : c.epi == Epilogue::SwiGLU ? (turing ? detail::nvfp4_swiglu_wide_turing(nt)
+                                                    : peer  ? detail::nvfp4_swiglu_wide_peer(nt)
+                                                            : detail::nvfp4_swiglu_wide(nt))
+                                                  : (turing ? detail::nvfp4_wide_turing(nt)
+                                                     : peer ? detail::nvfp4_wide_peer(nt)
+                                                            : detail::nvfp4_wide(nt));
     const int64_t R = peer ? (int64_t) per_sm_here(k) * sm_count_of(current_device()) : resident(k);   // (also its smem allowance)
     int tiles = p.tiles, grid = p.grid;
     if (wide) {

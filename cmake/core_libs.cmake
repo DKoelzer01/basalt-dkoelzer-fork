@@ -212,11 +212,11 @@ if(BASALT_PEER_ARCH_FLAGS)
       APPEND PROPERTY COMPILE_OPTIONS ${BASALT_PEER_ARCH_FLAGS})
 endif()
 # Muse Glimmer's layer split takes an older card (GpuModes::split_older: sm_89 / sm_86 / sm_80 in a -DPEER_ADA / -DPEER_AMPERE
-# build): its layers' attention and glue run there (the prompt attention's tiles by cp.async, attn_prompt.cu). Here and not in
-# museglimmer.cmake: model_libs.cmake is read before this file sets BASALT_PEER_ARCH_FLAGS. From sm_80 only (bf16 mma, cp.async):
-# a Turing peer (sm_75, -DPEER_TURING=ON) is refused for the split by GpuModes::split_older_min.
+# build, and sm_75 in a -DPEER_TURING build): its layers' attention and glue run there (the prompt attention's tiles by
+# cp.async, attn_prompt.cu). Here and not in museglimmer.cmake: model_libs.cmake is read before this file sets
+# BASALT_PEER_ARCH_FLAGS. A Turing card (fork) builds the same sources with sm75_compat.cuh standing in for what it lacks
+# (bf16 mma, cp.async, mbarrier) and fewer stages for its 64 KiB of shared memory a block.
 set(BASALT_SPLIT_OLDER_ARCH_FLAGS ${BASALT_PEER_ARCH_FLAGS})
-list(FILTER BASALT_SPLIT_OLDER_ARCH_FLAGS EXCLUDE REGEX "compute_75")
 if(BASALT_SPLIT_OLDER_ARCH_FLAGS AND BASALT_MODEL_MUSEGLIMMER)
   set_property(SOURCE
       src/models/museglimmer/kernels/attn.cu

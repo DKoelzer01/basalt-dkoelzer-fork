@@ -12,6 +12,7 @@
 // chunk's end), each lane's copies arriving on the stage's mbarrier (cp.async.mbarrier.arrive.noinc): the consumers' work
 // and every row's arithmetic are unchanged.
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/sm75_compat.cuh"
 #include "basalt/models/museglimmer/kernels.hpp"
 #include "kv_fp4.cuh"
 
@@ -42,9 +43,13 @@ __device__ __forceinline__ void ldsm4t(unsigned& r0, unsigned& r1, unsigned& r2,
                  : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(su32(p)));
 }
 __device__ __forceinline__ void mma(float (&c)[4], const unsigned (&a)[4], unsigned b0, unsigned b1) {
+#if BASALT_SM75   // a Turing card: two m16n8k8 steps (sm75_compat.cuh)
+    bk::sm75::mma_k16_f16(c, a[0], a[1], a[2], a[3], b0, b1);
+#else
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#endif
 }
 __device__ __forceinline__ unsigned h2(float lo, float hi) {
     const __half2 h = __floats2half2_rn(lo, hi);
@@ -71,8 +76,13 @@ __device__ __forceinline__ float ex2(float x) {
 #else
 #define BASALT_AP_TMA 0
 #endif
+// (a Turing card, sm_75, has no mbarrier: the software barrier of sm75_compat.cuh in the same 8 bytes)
 __device__ __forceinline__ void bar_init(uint64_t* b, unsigned n) {
+#if BASALT_SM75
+    bk::sm75::sbar_init(b, n);
+#else
     asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;\n" ::"r"(su32(b)), "r"(n));
+#endif
 }
 __device__ __forceinline__ void bar_init_fence() {
 #if BASALT_AP_TMA
@@ -92,7 +102,11 @@ __device__ __forceinline__ void bar_expect(uint64_t* b, unsigned bytes) {
 #endif
 }
 __device__ __forceinline__ void bar_arrive(uint64_t* b) {
+#if BASALT_SM75
+    bk::sm75::sbar_arrive(b);
+#else
     asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];\n" ::"r"(su32(b)) : "memory");
+#endif
 }
 __device__ __forceinline__ void bar_wait(uint64_t* b, unsigned parity) {
 #if BASALT_AP_TMA
@@ -100,6 +114,8 @@ __device__ __forceinline__ void bar_wait(uint64_t* b, unsigned parity) {
         "{\n .reg .pred p;\n W: mbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1;\n @!p bra W;\n}\n" ::"r"(su32(b)),
         "r"(parity)
         : "memory");
+#elif BASALT_SM75
+    bk::sm75::sbar_wait(b, parity);
 #else
     asm volatile(
         "{\n .reg .pred p;\n W: mbarrier.test_wait.parity.shared::cta.b64 p, [%0], %1;\n @!p bra W;\n}\n" ::"r"(su32(b)),
@@ -130,11 +146,19 @@ __device__ __forceinline__ void tma2(void* dst, const void* map, int c0, int c1,
 }
 // [older card] 16 bytes from global memory, or zeros (n 0: past the chunk's end, where a tensor copy fills zeros)
 __device__ __forceinline__ void cp16z(void* dst, const void* src, unsigned n) {
+#if BASALT_SM75
+    bk::sm75::copy_now<16>(dst, src, n);
+#else
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(su32(dst)), "l"(src), "r"(n) : "memory");
+#endif
 }
 // [older card] the lane's copies issued so far arrive on b once they land (b counts one arrival a lane)
 __device__ __forceinline__ void cp_arrive(uint64_t* b) {
+#if BASALT_SM75   // the copies have landed: the lane's arrival
+    bk::sm75::sbar_arrive(b);
+#else
     asm volatile("cp.async.mbarrier.arrive.noinc.shared.b64 [%0];\n" ::"r"(su32(b)) : "memory");
+#endif
 }
 
 // A tensor map as a kernel argument (as fp4_dense.cu: the bytes at the alignment the hardware needs)
@@ -516,6 +540,15 @@ int shape(PromptArgs& a, int rows, int G) {
 
 // Whether the current card stages by tensor copies: this build's capability (an older card of a layer split stages by
 // cp.async)
+// Whether the current card is a Turing card (sm_75: 64 KiB of shared memory a block, so fewer stages)
+bool turing_here() {
+    int dev = 0, major = 0, minor = 0;
+    cudaGetDevice(&dev);
+    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+    cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+    return major * 10 + minor < 80;
+}
+
 bool tma_here() {
     int dev = 0, major = 0, minor = 0;
     cudaGetDevice(&dev);
@@ -587,7 +620,13 @@ void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
     const cudaStream_t st = (cudaStream_t) stream;
     constexpr int F16 = (int) KvType::F16, I8 = (int) KvType::I8, F8 = (int) KvType::F8, N4 = (int) KvType::N4;
     // tiles of 48 keys (32 from an int8 cache, its conversion the slower), as many stages as fit one block an SM
-    if (p.kv_type == KvType::F16) launch<F16, 48, 3>(a, rows, G, st);
+    // a Turing card: two stages (64 KiB a block), the same rows' arithmetic
+    if (turing_here()) {
+        if (p.kv_type == KvType::F16) launch<F16, 48, 2>(a, rows, G, st);
+        else if (p.kv_type == KvType::I8) launch<I8, 32, 2, 2>(a, rows, G, st);
+        else if (p.kv_type == KvType::N4) launch<N4, 32, 2, 2>(a, rows, G, st);
+        else launch<F8, 32, 2, 2>(a, rows, G, st);
+    } else if (p.kv_type == KvType::F16) launch<F16, 48, 3>(a, rows, G, st);
     else if (p.kv_type == KvType::I8) launch<I8, 32, 4, 3>(a, rows, G, st);
     else if (p.kv_type == KvType::N4) launch<N4, 32, 4, 3>(a, rows, G, st);
     else launch<F8, 48, 3, 2>(a, rows, G, st);
