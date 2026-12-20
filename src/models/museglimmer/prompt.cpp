@@ -6,11 +6,13 @@
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/prefill/fp4_dense.hpp"
+#include "basalt/prefill/moe_mmq.hpp"
 #include "models/museglimmer/model.hpp"
 #include "models/museglimmer/split_blas.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
@@ -50,7 +52,16 @@ void PromptPath::layout(Carve& c, const Geometry& g) {
         a16_ = c.take<uint16_t>(C * std::max(E, qd)), a16h_ = c.take<uint16_t>(C * F);
         wblk_ = c.take<uint16_t>((size_t) kA16Bytes / 2);
         gblk_ = c.take<float>(C * (size_t) kA16Rows), ublk_ = c.take<float>(C * (size_t) kA16Rows);
+        if (a8_wanted()) {   // (fork) A8
+            q8_ = c.take<uint8_t>(basalt::prefill::mmq::q8_bytes((int64_t) C, (int64_t) std::max({E, qd, F})));
+            ids_ = c.take<int32_t>(C), bounds_ = c.take<int32_t>(2);
+        }
     }
+}
+
+bool PromptPath::a8_wanted() {
+    const char* e = std::getenv("BASALT_GLIMMER_OLDER_A8");
+    return e && e[0] == '1' && basalt::prefill::mmq::built();
 }
 
 uint64_t PromptPath::bytes(const Geometry& g, bool older) {
@@ -101,6 +112,14 @@ bool PromptPath::init(const MuseGlimmerModel& m, std::string& err) {
     int dev = 0;
     cudaGetDevice(&dev);
     older_ = m.cut().split() && m.cut().older_device(dev);
+    if (older_) {   // (fork) a Turing card: cuBLAS runs bf16 on its CUDA cores (about 6x slower than its f16 tensor cores)
+        int major = 0, minor = 0;
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+        f16_ = major * 10 + minor < 80;
+        a8_ = a8_wanted();
+        if (a8_) mmq_ = std::make_unique<basalt::prefill::mmq::Context>();
+    }
     if (m.cut().split() && dev != m.device()) {   // [split] a later card: its products take the main card's algorithms
         main_bits_ = std::make_unique<MainCardBlas>();
         if (!main_bits_->init(m.device(), err)) return false;
@@ -257,12 +276,53 @@ void PromptPath::product_a16(const Mat& w, int64_t r0, int64_t n, float* y, int6
     const int64_t blk = std::max<int64_t>(128, kA16Bytes / (w.K * 2) / 128 * 128);
     for (int64_t b = r0; b < r0 + n; b += blk) {
         const int64_t nb = std::min(blk, r0 + n - b);
-        planes_bf16_rows(w.w, w.rows, w.K, b, nb, wblk_, st);
-        const cublasStatus_t e = cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, (int) nb, rows, (int) w.K, w.scale, wblk_, CUDA_R_16BF, (int) w.K,
-                                              act, CUDA_R_16BF, (int) w.K, zero_, y + (b - r0), CUDA_R_32F, (int) ld, CUBLAS_COMPUTE_32F,
+        // (fork) a Turing card: the rows and (bf16_to_f16, forward_a16) the input as f16, exact in f16's range
+        if (f16_) planes_f16_rows(w.w, w.rows, w.K, b, nb, wblk_, st);
+        else planes_bf16_rows(w.w, w.rows, w.K, b, nb, wblk_, st);
+        const cudaDataType_t t16 = f16_ ? CUDA_R_16F : CUDA_R_16BF;
+        const cublasStatus_t e = cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, (int) nb, rows, (int) w.K, w.scale, wblk_, t16, (int) w.K,
+                                              act, t16, (int) w.K, zero_, y + (b - r0), CUDA_R_32F, (int) ld, CUBLAS_COMPUTE_32F,
                                               CUBLAS_GEMM_DEFAULT);
         if (e != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("museglimmer prompt (older card): cuBLAS status " + std::to_string((int) e));
     }
+}
+
+// (fork) A8 on an older card: q8_1 rows; a buffer of R rows holds block k (128 values) of row r at block k R + r, so the
+// column slices of a bf16 input quantize one at a time into their own blocks (slices of whole 512-value groups)
+void PromptPath::quantize_a8(const uint16_t* act, int64_t lda, int64_t K, int rows, cudaStream_t st) {
+    namespace mq = basalt::prefill::mmq;
+    const size_t bs = (mq::q8_bytes(1, 512) - mq::q8_bytes(1, 0)) / 4;   // a block's bytes
+    iota_rows(ids_, bounds_, rows, st);
+    for (int64_t c0 = 0; c0 < K; c0 += kA16Rows) {
+        const int64_t cs = std::min<int64_t>(kA16Rows, K - c0);
+        bf16_cols_f32(act, lda, rows, c0, cs, gblk_, st);
+        mq::quantize(gblk_, nullptr, static_cast<uint8_t*>(q8_) + (size_t) (c0 / 128) * (size_t) rows * bs, 40, cs, cs, rows, st);
+    }
+}
+
+void PromptPath::quantize_a8(const float* x, int64_t ld, int64_t K, int rows, cudaStream_t st) {
+    iota_rows(ids_, bounds_, rows, st);
+    basalt::prefill::mmq::quantize(x, nullptr, q8_, 40, K, ld, rows, st);
+}
+
+void PromptPath::product_a8(const Mat& w, int64_t r0, int64_t n, float* y, int64_t ld, int rows, cudaStream_t st) {
+    namespace mq = basalt::prefill::mmq;
+    constexpr int kNvfp4 = 40;   // GGML_TYPE_NVFP4
+    const int64_t row_bytes = w.K / 64 * 36;
+    const int64_t past = (int64_t) mq::read_past_bytes(kNvfp4, w.K);
+    const int64_t blk = std::max<int64_t>(128, (kA16Bytes - past - 256) / row_bytes / 128 * 128);
+    for (int64_t b = r0; b < r0 + n; b += blk) {
+        const int64_t nb = std::min(blk, r0 + n - b);
+        planes_nvfp4_rows(w.w, w.rows, w.K, b, nb, wblk_, st);
+        if (past > 0) cudaMemsetAsync(reinterpret_cast<uint8_t*>(wblk_) + nb * row_bytes, 0, (size_t) past, st);
+        if (mmq_loaded_.insert(nb).second) mq::load(kNvfp4, nb);
+        mq::Product p;
+        p.w = wblk_, p.type = kNvfp4, p.w_rows = nb, p.w_cols = w.K, p.expert_bytes = (size_t) (nb * row_bytes), p.n = 1;
+        p.xq = q8_, p.bounds = bounds_, p.ids = ids_, p.total_rows = rows, p.max_rows = rows;
+        p.dst = y + (b - r0), p.ld_dst = ld;
+        mmq_->run(p, st);
+    }
+    scale_cols(y, ld, rows, n, w.scale, st);
 }
 
 void PromptPath::forward_a16(int l0, int l1, int rows, int64_t pos0, const int32_t* pos, const std::vector<SegKv>& caches,
@@ -277,7 +337,13 @@ void PromptPath::forward_a16(int l0, int l1, int rows, int64_t pos0, const int32
     for (int l = l0; l < l1; ++l) {
         const LayerWeights& w = m.layer(l);
         const LayerShape& s = w.sh;
-        product_a16(w.qgkv, 0, QG, qg_, QG, a16_, rows, st);
+        if (a8_) {   // (fork) A8
+            quantize_a8(a16_, E, E, rows, st);
+            product_a8(w.qgkv, 0, QG, qg_, QG, rows, st);
+        } else {
+            if (f16_) bf16_to_f16(a16_, (int64_t) rows * E, st);   // (fork) a Turing card's products take f16 rows
+            product_a16(w.qgkv, 0, QG, qg_, QG, a16_, rows, st);
+        }
         Prep p;
         p.q = qg_, p.k = qg_ + 2 * qd, p.v = qg_ + 2 * qd + kd, p.ldq = p.ldk = p.ldv = QG, p.pos = pos;
         p.q_scale = g.q_scale / std::sqrt((float) g.hd), p.rope = w.rope, p.eps = g.rms_eps, p.sh = s, p.kv_type = m.layer_kv_type(l);
@@ -288,18 +354,37 @@ void PromptPath::forward_a16(int l0, int l1, int rows, int64_t pos0, const int32
         a.q = qp_, a.pos0 = pos0, a.gate = qg_ + qd, a.ld_gate = QG, a.sh = s, a.kv_type = m.layer_kv_type(l), a.kv = caches[(size_t) l];
         a.out = att_;
         attn_prompt(a, rows, st);
-        wg::pack(att_, qd, qd, rows, a16_, st);
-        product_a16(w.o, 0, E, tmp_, E, a16_, rows, st);
+        if (a8_) {
+            quantize_a8(att_, qd, qd, rows, st);
+            product_a8(w.o, 0, E, tmp_, E, rows, st);
+        } else {
+            wg::pack(att_, qd, qd, rows, a16_, st);
+            if (f16_) bf16_to_f16(a16_, (int64_t) rows * qd, st);
+            product_a16(w.o, 0, E, tmp_, E, a16_, rows, st);
+        }
         // the post-attention norm and residual, then the MLP's input (decode's kernel)
         add_norm_pack(x_, tmp_, w.post_attn, g.post_eps, w.ffn_norm, g.rms_eps, a16_, rows, E, st);
+        if (a8_) quantize_a8(a16_, E, E, rows, st);
+        else if (f16_) bf16_to_f16(a16_, (int64_t) rows * E, st);
         // gate and up a block of rows at a time, their SwiGLU as the down product's bf16 rows
         for (int64_t r0 = 0; r0 < F; r0 += kA16Rows) {
             const int64_t nb = std::min<int64_t>(kA16Rows, F - r0);
-            product_a16(w.gate, r0, nb, gblk_, nb, a16_, rows, st);
-            product_a16(w.up, r0, nb, ublk_, nb, a16_, rows, st);
+            if (a8_) {
+                product_a8(w.gate, r0, nb, gblk_, nb, rows, st);
+                product_a8(w.up, r0, nb, ublk_, nb, rows, st);
+            } else {
+                product_a16(w.gate, r0, nb, gblk_, nb, a16_, rows, st);
+                product_a16(w.up, r0, nb, ublk_, nb, a16_, rows, st);
+            }
             swiglu_pack(gblk_, ublk_, rows, nb, a16h_ + r0, F, st);
         }
-        product_a16(w.down, 0, E, mlp_, E, a16h_, rows, st);
+        if (a8_) {
+            quantize_a8(a16h_, F, F, rows, st);
+            product_a8(w.down, 0, E, mlp_, E, rows, st);
+        } else {
+            if (f16_) bf16_to_f16(a16h_, (int64_t) rows * F, st);
+            product_a16(w.down, 0, E, mlp_, E, a16h_, rows, st);
+        }
         FfnEnd fe;
         fe.x = x_, fe.mlp = mlp_, fe.n_post = w.post_ffw, fe.eps_post = g.post_eps, fe.eps = g.rms_eps;
         if (l + 1 < l1) fe.next_w = m.layer(l + 1).attn_norm, fe.act = a16_;   // the next layer's input on this card

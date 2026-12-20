@@ -8,6 +8,7 @@
 #pragma once
 
 #include "basalt/models/museglimmer/kernels.hpp"
+#include "basalt/prefill/moe_mmq.hpp"
 #include "models/museglimmer/split_blas.hpp"
 
 #include <cuda_runtime.h>
@@ -15,6 +16,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <set>
 #include <vector>
 
 namespace basalt::models::museglimmer {
@@ -96,6 +98,7 @@ private:
     // [older card] forward_a16's buffers: the products' bf16 inputs [C][max(E, qd)], the SwiGLU's [C][F], a block of a
     // matrix's rows as bf16, the gate's and up's sums of a block [C][kA16Rows]
     bool older_ = false;
+    bool f16_ = false;   // (fork) a Turing older card: its A16 products in f16 (planes_f16_rows, bf16_to_f16)
     uint16_t *a16_ = nullptr, *a16h_ = nullptr, *wblk_ = nullptr;
     float *gblk_ = nullptr, *ublk_ = nullptr;
     static constexpr int64_t kA16Bytes = 32ll << 20;            // a block of a matrix's rows as bf16, at most
@@ -103,6 +106,21 @@ private:
     /// y[t * ld + r] = scale * (w's rows as bf16) . act[t] for t < rows (act [rows][w.K] bf16), the matrix a block of rows
     /// at a time through wblk_ on cuBLAS (FP32 sums)
     void product_a16(const Mat& w, int64_t r0, int64_t n, float* y, int64_t ld, const uint16_t* act, int rows, cudaStream_t st);
+    // (fork) [older card] A8: the products on the int8 tensor cores (llama.cpp's MMQ, prefill/moe_mmq.hpp): the input rows
+    // rounded to q8_1 (an fp32 scale a 32 values), the weights' planes a block of rows at a time as ggml NVFP4 blocks
+    // through wblk_ (the same codes and scales). BASALT_GLIMMER_OLDER_A8=1 (KLD-gated; default A16).
+    static bool a8_wanted();
+    bool a8_ = false;
+    void* q8_ = nullptr;                                        // the quantized input [C][max(E, qd, F)]
+    int32_t *ids_ = nullptr, *bounds_ = nullptr;                // identity rows [C], {0, rows}
+    std::unique_ptr<basalt::prefill::mmq::Context> mmq_;
+    std::set<int64_t> mmq_loaded_;                              // the weight-row counts whose tiles are readied
+    /// the q8_1 input of `rows` bf16 rows of K values (lda apart), through gblk_ in column slices
+    void quantize_a8(const uint16_t* act, int64_t lda, int64_t K, int rows, cudaStream_t st);
+    /// the same of fp32 rows (ld apart), direct
+    void quantize_a8(const float* x, int64_t ld, int64_t K, int rows, cudaStream_t st);
+    /// product_a16 on the q8_1 input of the last quantize_a8 (the matrix's tensor scale applied to its columns)
+    void product_a8(const Mat& w, int64_t r0, int64_t n, float* y, int64_t ld, int rows, cudaStream_t st);
     static constexpr size_t kBlasWorkspace = 32u << 20;
     void* blas_ = nullptr;                                      // cublasHandle_t
     std::unique_ptr<MainCardBlas> main_bits_;                   // [split] on a later card: the main card's algorithms

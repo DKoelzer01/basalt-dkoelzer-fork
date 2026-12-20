@@ -7,9 +7,11 @@
 #include "basalt/kernels/pdl.hpp"
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <stdexcept>
 #include <string>
 
@@ -271,6 +273,28 @@ __global__ void planes_bf16_kernel(const uint8_t* __restrict__ w, int64_t rows, 
     out[i] = *reinterpret_cast<const uint32_t*>(&h);
 }
 
+// [Turing card] the same as f16 (exact: a code times a UE4M3 scale has at most five significant bits, |v| <= 2688, >= 2^-10)
+__global__ void planes_f16_kernel(const uint8_t* __restrict__ w, int64_t rows, int64_t K, int64_t r0, int64_t n, uint32_t* __restrict__ out) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x, half = K / 2;
+    if (i >= n * half) return;
+    const int64_t r = r0 + i / half, b = i - (i / half) * half;
+    const uint8_t code = w[r * half + b];
+    const uint8_t sc = w[bk::nvfp4p::scale_offset(rows, K) + (size_t) bk::nvfp4p::scale_index(r, (2 * b) / 16, K)];
+    __nv_fp8_e4m3 sv;
+    *reinterpret_cast<uint8_t*>(&sv) = sc;
+    const float s = (float) sv;
+    const __half2 h = __floats2half2_rn(e2m1(code & 15) * s, e2m1(code >> 4) * s);
+    out[i] = *reinterpret_cast<const uint32_t*>(&h);
+}
+
+// [Turing card] bf16 values as f16 in place, saturating at +-65504
+__global__ void bf16_to_f16_kernel(uint16_t* __restrict__ p, int64_t n) {
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) {
+        const float v = fminf(fmaxf(__uint_as_float((uint32_t) p[i] << 16), -65504.0f), 65504.0f);
+        p[i] = __half_as_ushort(__float2half_rn(v));
+    }
+}
+
 // [older card] h[t][c] (row t at h + t * ld_h) = bf16(silu(g) * u) for g, u of [T][width] (already scaled): the decode
 // window's SwiGLU epilogue (window_gemm.cuh) on a prompt chunk's rows
 __global__ void swiglu_pack_kernel(const float* __restrict__ g, const float* __restrict__ u, int64_t width, int64_t n,
@@ -283,6 +307,62 @@ __global__ void swiglu_pack_kernel(const float* __restrict__ g, const float* __r
     h[t * ld_h + c] = __bfloat16_as_ushort(__float2bfloat16_rn(hv));
 }
 
+// [fork, older card A8] a block of a planes matrix's rows as ggml NVFP4 blocks (the MMQ products' weights): the same codes
+// and UE4M3 scales, reordered - a 64-value block's four scales, then per 16 values 8 bytes holding value j (low nibble)
+// and value j + 8 (high). One thread a block.
+__global__ void planes_nvfp4_kernel(const uint8_t* __restrict__ w, int64_t rows, int64_t K, int64_t r0, int64_t n, uint32_t* __restrict__ out) {
+    const int64_t nbk = K / 64, idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n * nbk) return;
+    const int64_t r = r0 + idx / nbk, kb = idx - (idx / nbk) * nbk;
+    const uint4* cp = reinterpret_cast<const uint4*>(w + r * (K / 2) + kb * 32);
+    const uint4 c0 = cp[0], c1 = cp[1];
+    uint8_t c[32];
+    *reinterpret_cast<uint4*>(c) = c0;
+    *reinterpret_cast<uint4*>(c + 16) = c1;
+    const size_t so = bk::nvfp4p::scale_offset(rows, K);
+    uint32_t o[9];
+    o[0] = 0;
+#pragma unroll
+    for (int sb = 0; sb < 4; ++sb) o[0] |= (uint32_t) w[so + (size_t) bk::nvfp4p::scale_index(r, kb * 4 + sb, K)] << (8 * sb);
+#pragma unroll
+    for (int sb = 0; sb < 4; ++sb) {
+        uint32_t q[2] = {0, 0};
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int vl = 16 * sb + j, vh = vl + 8;
+            const uint32_t lo = (c[vl >> 1] >> (4 * (vl & 1))) & 15, hi = (c[vh >> 1] >> (4 * (vh & 1))) & 15;
+            q[j >> 2] |= (lo | hi << 4) << (8 * (j & 3));
+        }
+        o[1 + 2 * sb] = q[0], o[2 + 2 * sb] = q[1];
+    }
+    uint32_t* d = out + idx * 9;
+#pragma unroll
+    for (int i = 0; i < 9; ++i) d[i] = o[i];
+}
+
+// [fork, older card A8] columns [c0, c0 + cs) of bf16 rows (lda apart) as fp32 rows of cs values
+__global__ void bf16_cols_f32_kernel(const uint16_t* __restrict__ a, int64_t lda, int64_t c0, int64_t cs, int64_t n, float* __restrict__ out) {
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) {
+        const int64_t r = i / cs, c = i - r * cs;
+        out[i] = __uint_as_float((uint32_t) a[r * lda + c0 + c] << 16);
+    }
+}
+
+__global__ void iota_rows_kernel(int32_t* __restrict__ ids, int32_t* __restrict__ bounds, int rows) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < rows) ids[i] = i;
+    if (i == 0) bounds[0] = 0, bounds[1] = rows;
+}
+
+// y[r][c] *= s for c < n (a matrix's FP32 tensor scale on the products' columns)
+__global__ void scale_cols_kernel(float* __restrict__ y, int64_t ld, int64_t n, int64_t total, const float* __restrict__ s) {
+    const float f = *s;
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < total; i += (int64_t) gridDim.x * blockDim.x) {
+        const int64_t r = i / n, c = i - r * n;
+        y[r * ld + c] *= f;
+    }
+}
+
 }  // namespace
 
 void planes_bf16_rows(const uint8_t* w, int64_t rows, int64_t K, int64_t r0, int64_t n, uint16_t* out, void* stream) {
@@ -291,6 +371,48 @@ void planes_bf16_rows(const uint8_t* w, int64_t rows, int64_t K, int64_t r0, int
     const int64_t m = n * (K / 2);
     planes_bf16_kernel<<<(unsigned) ((m + 255) / 256), 256, 0, (cudaStream_t) stream>>>(w, rows, K, r0, n, reinterpret_cast<uint32_t*>(out));
     check("planes_bf16_rows");
+}
+
+void planes_f16_rows(const uint8_t* w, int64_t rows, int64_t K, int64_t r0, int64_t n, uint16_t* out, void* stream) {
+    if (n <= 0) return;
+    if (r0 % 128 != 0 || r0 + n > rows || K % 64 != 0) throw std::invalid_argument("museglimmer planes_f16_rows: rows or K");
+    const int64_t m = n * (K / 2);
+    planes_f16_kernel<<<(unsigned) ((m + 255) / 256), 256, 0, (cudaStream_t) stream>>>(w, rows, K, r0, n, reinterpret_cast<uint32_t*>(out));
+    check("planes_f16_rows");
+}
+
+void bf16_to_f16(uint16_t* p, int64_t n, void* stream) {
+    if (n <= 0) return;
+    const int64_t blocks = std::min<int64_t>((n + 255) / 256, 4096);
+    bf16_to_f16_kernel<<<(unsigned) blocks, 256, 0, (cudaStream_t) stream>>>(p, n);
+    check("bf16_to_f16");
+}
+
+void planes_nvfp4_rows(const uint8_t* w, int64_t rows, int64_t K, int64_t r0, int64_t n, void* out, void* stream) {
+    if (n <= 0) return;
+    if (r0 % 128 != 0 || r0 + n > rows || K % 64 != 0) throw std::invalid_argument("museglimmer planes_nvfp4_rows: rows or K");
+    const int64_t m = n * (K / 64);
+    planes_nvfp4_kernel<<<(unsigned) ((m + 127) / 128), 128, 0, (cudaStream_t) stream>>>(w, rows, K, r0, n, static_cast<uint32_t*>(out));
+    check("planes_nvfp4_rows");
+}
+
+void bf16_cols_f32(const uint16_t* a, int64_t lda, int rows, int64_t c0, int64_t cs, float* out, void* stream) {
+    const int64_t n = (int64_t) rows * cs;
+    if (n <= 0) return;
+    bf16_cols_f32_kernel<<<(unsigned) std::min<int64_t>((n + 255) / 256, 8192), 256, 0, (cudaStream_t) stream>>>(a, lda, c0, cs, n, out);
+    check("bf16_cols_f32");
+}
+
+void iota_rows(int32_t* ids, int32_t* bounds, int rows, void* stream) {
+    iota_rows_kernel<<<(unsigned) ((std::max(rows, 1) + 255) / 256), 256, 0, (cudaStream_t) stream>>>(ids, bounds, rows);
+    check("iota_rows");
+}
+
+void scale_cols(float* y, int64_t ld, int rows, int64_t n, const float* s, void* stream) {
+    const int64_t total = (int64_t) rows * n;
+    if (total <= 0) return;
+    scale_cols_kernel<<<(unsigned) std::min<int64_t>((total + 255) / 256, 8192), 256, 0, (cudaStream_t) stream>>>(y, ld, n, total, s);
+    check("scale_cols");
 }
 
 void swiglu_pack(const float* g, const float* u, int rows, int64_t width, uint16_t* h, int64_t ld_h, void* stream) {

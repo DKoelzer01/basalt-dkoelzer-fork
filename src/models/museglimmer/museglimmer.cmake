@@ -12,7 +12,7 @@ add_library(model_museglimmer STATIC src/models/museglimmer/adapter.cpp src/mode
   src/models/museglimmer/batch_draft.cpp)
 target_include_directories(model_museglimmer PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src
   PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
-target_link_libraries(model_museglimmer PUBLIC model tokenizer engine_session museglimmer_kernels session_core kernels window_gemm prefill_fp4 cublas_library core
+target_link_libraries(model_museglimmer PUBLIC model tokenizer engine_session museglimmer_kernels session_core kernels window_gemm prefill_fp4 mmq cublas_library core
   ${_gpu_runtime_target})
 include(src/models/museglimmer/vision/vision.cmake)
 include(src/models/museglimmer/split.cmake)
@@ -67,4 +67,12 @@ if(BUILD_TESTING)
   target_link_libraries(museglimmer_kv_nvfp4_parity PRIVATE museglimmer_kernels ${_gpu_runtime_target})
   basalt_gpu_test(NAME museglimmer_kv_nvfp4_parity COMMAND museglimmer_kv_nvfp4_parity)
   set_tests_properties(museglimmer_kv_nvfp4_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+endif()
+# (fork) an older card's prompt products: A16 (cuBLAS) against A8 (MMQ), Glimmer's shapes, times and the difference
+if(BUILD_TESTING)
+  add_executable(museglimmer_a8_product tests/models/museglimmer/a8_product.cu)
+  target_link_libraries(museglimmer_a8_product PRIVATE museglimmer_kernels mmq cublas_library ${_gpu_runtime_target})
+  if(BASALT_SPLIT_OLDER_ARCH_FLAGS)
+    target_compile_options(museglimmer_a8_product PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:${BASALT_SPLIT_OLDER_ARCH_FLAGS}>)
+  endif()
 endif()

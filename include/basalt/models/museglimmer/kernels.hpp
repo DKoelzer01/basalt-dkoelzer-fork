@@ -221,6 +221,19 @@ void softcap_rows(const float* in, int64_t ld_in, int rows, int64_t n, float mul
 /// Rows r0 .. r0 + n - 1 (r0 a multiple of 128) of an NVFP4_PLANES matrix of rows x K as bf16 [n][K]: each code times its
 /// UE4M3 group scale, exact (the FP32 tensor scale left to the product).
 void planes_bf16_rows(const uint8_t* w, int64_t rows, int64_t K, int64_t r0, int64_t n, uint16_t* out, void* stream);
+/// (fork) The same rows as f16 [n][K], also exact (a code times a UE4M3 scale: at most 2688, at least 2^-10): a Turing card's
+/// products run on its f16 tensor cores (cuBLAS runs bf16 there on the CUDA cores, about 6x slower).
+void planes_f16_rows(const uint8_t* w, int64_t rows, int64_t K, int64_t r0, int64_t n, uint16_t* out, void* stream);
+/// (fork) n bf16 values as f16 in place (exact in f16's range; past +-65504 saturated): a Turing card's product rows.
+void bf16_to_f16(uint16_t* p, int64_t n, void* stream);
+/// [fork, older card A8] rows [r0, r0 + n) of a planes matrix as ggml NVFP4 blocks (36 bytes a 64 values, row-major) at out
+void planes_nvfp4_rows(const uint8_t* w, int64_t rows, int64_t K, int64_t r0, int64_t n, void* out, void* stream);
+/// [fork, older card A8] columns [c0, c0 + cs) of `rows` bf16 rows (lda apart) as fp32 rows of cs values
+void bf16_cols_f32(const uint16_t* a, int64_t lda, int rows, int64_t c0, int64_t cs, float* out, void* stream);
+/// [fork, older card A8] ids[i] = i for i < rows, bounds = {0, rows} (an MMQ product of one matrix)
+void iota_rows(int32_t* ids, int32_t* bounds, int rows, void* stream);
+/// [fork, older card A8] y[r][c] *= *s for r < rows, c < n
+void scale_cols(float* y, int64_t ld, int rows, int64_t n, const float* s, void* stream);
 /// h[t * ld_h + c] = bf16(silu(g[t][c]) * u[t][c]) for t < rows, c < width (g and u [rows][width], scaled): the decode
 /// window's SwiGLU epilogue.
 void swiglu_pack(const float* g, const float* u, int rows, int64_t width, uint16_t* h, int64_t ld_h, void* stream);
